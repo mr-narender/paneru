@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use crate::commands::{Command, Direction, Operation, ResizeDirection};
 use crate::config::{
-    Config, InitialWindowWidth, InitialWindowWidthMode, MainOptions, WindowParams,
+    Config, InitialWindowWidth, InitialWindowWidthMode, MainOptions, WindowParams, parse_command,
 };
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::{ActiveWorkspaceMarker, SpawnWindowTrigger};
@@ -487,6 +487,237 @@ fn test_window_vertical_resize_is_a_noop_outside_a_stack() {
             assert_window_size!(world, 1, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT);
         })
         .run(commands);
+}
+
+/// Four windows need 800px at the 200px minimum window height, more than the
+/// 748px viewport, so the column is split evenly below that minimum.
+fn assert_four_window_stack_split_evenly(world: &mut World) {
+    const ROW_HEIGHT: i32 = (TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT) / 4;
+    for id in 0..4 {
+        assert_window_at!(world, id, 0, TEST_MENUBAR_HEIGHT + ROW_HEIGHT * id);
+        assert_window_size!(world, id, TEST_WINDOW_WIDTH, ROW_HEIGHT);
+    }
+}
+
+#[test]
+fn test_stack_too_tall_for_the_minimum_height_is_split_evenly() {
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::First)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Stack(true)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Stack(true)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Stack(true)),
+        },
+    ];
+
+    TestHarness::new()
+        .with_windows(4)
+        .on_iteration(7, |world, _state| {
+            assert_four_window_stack_split_evenly(world);
+        })
+        .run(commands);
+}
+
+/// A whole stack joining a full-height window: not even the full-height window
+/// keeps its height, which takes a different give-up path in the binpacker.
+#[test]
+fn test_stack_joining_a_full_height_window_is_split_evenly() {
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::First)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Stack(true)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Stack(true)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Stack(true)),
+        },
+    ];
+
+    TestHarness::new()
+        .with_windows(4)
+        .on_iteration(6, |world, _state| {
+            let strip = world.query::<&LayoutStrip>().single(world).unwrap();
+            assert_eq!(strip.len(), 2, "windows 1-3 share the second column");
+        })
+        .on_iteration(7, |world, _state| {
+            assert_four_window_stack_split_evenly(world);
+        })
+        .run(commands);
+}
+
+/// A command as its keybinding names it, e.g. `window_step_grow`.
+fn binding(name: &str) -> Event {
+    let argv = name.split('_').collect::<Vec<_>>();
+    Event::Command {
+        command: parse_command(&argv).unwrap_or_else(|err| panic!("{name}: {err}")),
+    }
+}
+
+fn resize_step_config(step: f64) -> Config {
+    Config::try_from(format!("[options]\nwindow_resize_step = {step}\n[bindings]\n").as_str())
+        .expect("config should parse")
+}
+
+/// The width steps by `window_resize_step` of the display, stops at the full
+/// display width and at one step, and never wraps around.
+#[test]
+fn test_window_step_resize_changes_width_by_the_step_without_wrapping() {
+    let mut commands = vec![Event::MenuOpened { window_id: 0 }];
+    commands.extend((0..4).map(|_| binding("window_step_grow")));
+    commands.extend((0..4).map(|_| binding("window_step_shrink")));
+
+    // A quarter of the 1024px display is 256px.
+    let widths = [656, 912, 1024, 1024, 768, 512, 256, 256];
+    let mut harness = TestHarness::new()
+        .with_config(resize_step_config(0.25))
+        .with_windows(1);
+    for (index, width) in widths.into_iter().enumerate() {
+        harness = harness.on_iteration(index + 1, move |world, _state| {
+            assert_window_size!(world, 0, width, TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT);
+        });
+    }
+    harness.run(commands);
+}
+
+/// The default step is five percentage points of the display width.
+#[test]
+fn test_window_step_resize_defaults_to_five_points() {
+    const VIEWPORT_HEIGHT: i32 = TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT;
+
+    TestHarness::new()
+        .with_windows(1)
+        .on_iteration(1, |world, _state| {
+            // 400px is 39.0625% of 1024px, and 44.0625% is 451.2px.
+            assert_window_size!(world, 0, 451, VIEWPORT_HEIGHT);
+        })
+        .on_iteration(2, |world, _state| {
+            assert_window_size!(world, 0, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT);
+        })
+        .run(vec![
+            Event::MenuOpened { window_id: 0 },
+            binding("window_step_grow"),
+            binding("window_step_shrink"),
+        ]);
+}
+
+/// In a stack, the height steps by `window_resize_step` of the viewport, the
+/// neighbour absorbs the difference, and the neighbour keeps its minimum.
+#[test]
+fn test_window_vertical_step_resize_changes_height_by_the_step() {
+    const VIEWPORT_HEIGHT: i32 = TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT;
+
+    let mut commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::First)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Stack(true)),
+        },
+        binding("window_vertical_step_grow"),
+        binding("window_vertical_step_shrink"),
+    ];
+    commands.extend((0..4).map(|_| binding("window_vertical_step_grow")));
+
+    // A tenth of the 748px viewport is 74.8px, and 548px leaves the neighbour
+    // its 200px minimum.
+    let heights = [449, 374, 449, 524, 548, 548];
+    let mut harness = TestHarness::new()
+        .with_config(resize_step_config(0.1))
+        .with_windows(2)
+        .on_iteration(3, |world, _state| {
+            assert_window_size!(world, 1, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT / 2);
+        });
+    for (index, height) in heights.into_iter().enumerate() {
+        harness = harness.on_iteration(index + 4, move |world, _state| {
+            assert_window_size!(world, 1, TEST_WINDOW_WIDTH, height);
+            assert_window_size!(world, 0, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT - height);
+        });
+    }
+    harness.run(commands);
+}
+
+/// Even with a large `window_resize_step`, shrinking a stacked window still
+/// reaches `MIN_WINDOW_HEIGHT` rather than getting stranded at one step.
+#[test]
+fn test_window_vertical_step_shrink_reaches_minimum_height_with_large_step() {
+    const VIEWPORT_HEIGHT: i32 = TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT;
+    const MIN_HEIGHT: i32 = 200;
+
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::First)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Stack(true)),
+        },
+        binding("window_vertical_step_shrink"),
+    ];
+
+    TestHarness::new()
+        .with_config(resize_step_config(0.5))
+        .with_windows(2)
+        .on_iteration(3, |world, _state| {
+            assert_window_size!(world, 1, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT / 2);
+        })
+        .on_iteration(4, |world, _state| {
+            assert_window_size!(world, 1, TEST_WINDOW_WIDTH, MIN_HEIGHT);
+            assert_window_size!(world, 0, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT - MIN_HEIGHT);
+        })
+        .run(commands);
+}
+
+/// Outside a stack a column's lone window always fills the viewport height.
+#[test]
+fn test_window_vertical_step_resize_is_a_noop_outside_a_stack() {
+    const VIEWPORT_HEIGHT: i32 = TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT;
+
+    TestHarness::new()
+        .with_windows(1)
+        .on_iteration(1, |world, _state| {
+            assert_window_size!(world, 0, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT);
+        })
+        .run(vec![
+            Event::MenuOpened { window_id: 0 },
+            binding("window_vertical_step_shrink"),
+        ]);
 }
 
 #[test]
@@ -985,6 +1216,132 @@ fn test_closing_floating_window_does_not_reinsert_it_into_the_strip() {
                 assert!(
                     world.get::<crate::manager::Window>(entity).is_some(),
                     "strip holds {entity}, which is no longer a window"
+                );
+            }
+        })
+        .run(commands);
+}
+
+/// Closing a floating window while AX still reports `is_alive() == true`
+/// (e.g., an exiting app returning `kAXErrorCannotComplete` instead of
+/// `kAXErrorInvalidUIElement`, or lagging AX teardown) must not let
+/// `On<Remove<Unmanaged>>` re-insert the despawning entity as a phantom tile
+/// into the `LayoutStrip`.
+#[test]
+fn test_closing_floating_window_while_ax_still_reports_alive_leaves_no_phantom_in_strip() {
+    let commands = vec![
+        Event::Command {
+            command: Command::PrintState,
+        },
+        Event::WindowDestroyed {
+            window_id: 1,
+            source: DestroySource::Accessibility,
+        },
+        Event::Command {
+            command: Command::PrintState,
+        },
+    ];
+
+    let mut params = WindowParams::new("^Window 1$", None);
+    params.floating = Some(true);
+    let config: Config = (MainOptions::default(), vec![params]).into();
+
+    TestHarness::new()
+        .with_config(config)
+        .with_windows(3)
+        .on_iteration(2, |world, _state| {
+            assert!(!window_exists(world, 1), "closed window must be despawned");
+            let mut strips = world.query::<&LayoutStrip>();
+            let entities = strips
+                .iter(world)
+                .flat_map(LayoutStrip::all_windows)
+                .collect::<Vec<_>>();
+            for entity in entities {
+                assert!(
+                    world.get::<crate::manager::Window>(entity).is_some(),
+                    "strip holds despawned phantom entity {entity}"
+                );
+            }
+        })
+        .run(commands);
+}
+
+/// Terminating an application recursively despawns its child `Window` entities.
+/// When a child window was floating (`Unmanaged::Floating`) and AX still
+/// reports `is_alive() == true` (e.g. `kAXErrorCannotComplete` on an exiting
+/// process), `On<Remove<Unmanaged>>` must not re-insert the despawning child
+/// into a `LayoutStrip`.
+#[test]
+fn test_terminating_app_with_floating_window_while_ax_still_reports_alive_leaves_no_phantom_in_strip()
+ {
+    let float_pid = TEST_PROCESS_ID + 1;
+    let float_psn = crate::platform::ProcessSerialNumber {
+        high: 0,
+        low: float_pid.cast_unsigned(),
+    };
+
+    let mut params = WindowParams::new("^FloatApp$", None);
+    params.floating = Some(true);
+    let config: Config = (MainOptions::default(), vec![params]).into();
+
+    let mut harness = TestHarness::new().with_config(config).with_windows(2);
+    harness
+        .mock_state
+        .spawn_app(float_pid, "com.test.float", "FloatApp");
+    let float_proc = harness.mock_state.create_process(float_pid);
+    let float_app = harness.mock_state.create_application(float_pid);
+    let float_win = harness.mock_state.spawn_window(
+        float_pid,
+        TEST_WORKSPACE_ID,
+        99,
+        IRect::new(50, 50, 450, 450),
+    );
+    harness
+        .mock_state
+        .update_window(99, |w| w.title = "FloatApp".to_string());
+    {
+        let world = harness.world();
+        let proc_entity = world.spawn(crate::ecs::BProcess(Box::new(float_proc))).id();
+        world.spawn((crate::ecs::ExistingMarker, ChildOf(proc_entity), float_app));
+        world.trigger(crate::ecs::SpawnWindowTrigger(vec![float_win]));
+    }
+
+    let commands = vec![
+        Event::Command {
+            command: Command::PrintState,
+        },
+        Event::ApplicationTerminated { psn: float_psn },
+        Event::Command {
+            command: Command::PrintState,
+        },
+    ];
+
+    harness
+        .on_iteration(0, |world, _state| {
+            let e99 = find_window_entity(99, world);
+            assert!(
+                matches!(
+                    world.get::<crate::ecs::Unmanaged>(e99),
+                    Some(crate::ecs::Unmanaged::Floating)
+                ),
+                "window 99 must start floating"
+            );
+        })
+        .on_iteration(2, |world, _state| {
+            assert!(
+                !window_exists(world, 99),
+                "terminated app's floating window must be despawned"
+            );
+            let mut strips = world.query::<&LayoutStrip>();
+            let entities = strips
+                .iter(world)
+                .flat_map(LayoutStrip::all_windows)
+                .collect::<Vec<_>>();
+            assert_eq!(entities.len(), 2, "only the 2 tiled windows must remain");
+            for entity in entities {
+                assert!(
+                    world.get::<crate::manager::Window>(entity).is_some(),
+                    "strip holds despawned phantom entity {entity}"
                 );
             }
         })
@@ -2276,6 +2633,22 @@ fn test_window_resize_pressed_again_while_refused_starts_from_the_kept_width() {
     harness.run(vec![shrink()]);
     harness.advance(Duration::from_millis(300));
     harness.run(vec![shrink()]);
+    harness.advance(Duration::from_secs(2));
+
+    let world = harness.world();
+    assert_window_size!(world, 1, 400, 748);
+    assert_window_at!(world, 0, 0, TEST_MENUBAR_HEIGHT);
+    assert_window_at!(world, 1, 400, TEST_MENUBAR_HEIGHT);
+    assert_window_at!(world, 2, 800, TEST_MENUBAR_HEIGHT);
+}
+
+#[test]
+fn test_window_step_resize_pressed_again_while_refused_leaves_the_strip_in_place() {
+    let mut harness = focused_middle_window_with_min_width(400);
+
+    harness.run(vec![binding("window_step_shrink")]);
+    harness.advance(Duration::from_millis(300));
+    harness.run(vec![binding("window_step_shrink")]);
     harness.advance(Duration::from_secs(2));
 
     let world = harness.world();

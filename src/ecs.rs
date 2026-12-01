@@ -3,14 +3,15 @@ use std::time::Duration;
 
 use bevy::MinimalPlugins;
 use bevy::app::App as BevyApp;
-use bevy::app::{First, Last, PostUpdate, PreUpdate, Startup};
+use bevy::app::{AppExit, First, Last, PostUpdate, PreUpdate, Startup};
 use bevy::ecs::change_detection::DetectChanges;
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::lifecycle::RemovedComponents;
+use bevy::ecs::message::Messages;
 use bevy::ecs::query::{Added, Changed, Or, With, Without};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::schedule::SystemCondition;
-use bevy::ecs::schedule::common_conditions::{not, resource_changed, resource_exists};
+use bevy::ecs::schedule::common_conditions::{not, on_message, resource_changed, resource_exists};
 use bevy::ecs::schedule::{ScheduleLabel as _, SingleThreadedExecutor, SystemSet};
 use bevy::ecs::system::{Commands, EntityCommands, Local, Query, Res, SystemId};
 use bevy::prelude::Event as BevyEvent;
@@ -232,6 +233,8 @@ pub fn register_systems(app: &mut bevy::app::App) {
         };
     let native_tabs_enabled =
         |config: Option<Res<Config>>| config.is_none_or(|config| config.native_tabs_enabled());
+    let not_exiting =
+        |exit: Option<Res<Messages<AppExit>>>| exit.is_none_or(|exit| exit.is_empty());
 
     app.configure_sets(
         First,
@@ -281,7 +284,12 @@ pub fn register_systems(app: &mut bevy::app::App) {
     app.add_message::<OverviewEvent>();
     // Sample Bevy time after the blocking OS wait, so this frame uses its own
     // elapsed interval rather than the previous frame's sleep.
-    app.add_systems(First, systems::pump_events.in_set(FirstSet::Pump));
+    app.add_systems(
+        First,
+        systems::pump_events
+            .in_set(FirstSet::Pump)
+            .run_if(not_exiting),
+    );
     app.add_systems(
         PreUpdate,
         (
@@ -338,7 +346,8 @@ pub fn register_systems(app: &mut bevy::app::App) {
                 .after(systems::add_existing_application),
             systems::finish_setup
                 .after(triggers::apply_window_positions)
-                .run_if(resource_exists::<Initializing>),
+                .run_if(resource_exists::<Initializing>)
+                .run_if(not_exiting),
         )
             .in_set(UpdateSet::Spawn),
     );
@@ -351,10 +360,16 @@ pub fn register_systems(app: &mut bevy::app::App) {
                 .run_if(resource_exists::<LowPowerMode>)
                 .run_if(on_timer(LOW_POWER_MODE_CHECK)),
             restore::tick_restore_grace,
-            state::periodic_state_save.run_if(on_timer(Duration::from_mins(5))),
-            state::cleanup_on_exit,
+            state::periodic_state_save
+                .run_if(resource_exists::<state::LayoutStateFile>)
+                .run_if(not(resource_exists::<Initializing>))
+                .run_if(on_timer(Duration::from_mins(5))),
+            state::cleanup_on_exit
+                .run_if(resource_exists::<state::LayoutStateFile>)
+                .run_if(not(resource_exists::<Initializing>))
+                .run_if(on_message::<AppExit>),
             script_state::periodic_script_state_save.run_if(on_timer(Duration::from_mins(5))),
-            script_state::script_state_cleanup_on_exit,
+            script_state::script_state_cleanup_on_exit.run_if(on_message::<AppExit>),
         )
             .in_set(UpdateSet::Housekeeping),
     );
@@ -393,7 +408,7 @@ pub fn register_systems(app: &mut bevy::app::App) {
     // The runner exits only once the whole frame has run, so cleanup has to
     // come after every system that writes window frames, or a running
     // animation overwrites the frames it restores.
-    app.add_systems(Last, systems::cleanup_on_exit);
+    app.add_systems(Last, systems::cleanup_on_exit.run_if(on_message::<AppExit>));
 }
 
 /// Registers all the event triggers for the window manager.
@@ -1064,11 +1079,11 @@ pub fn setup_bevy_app(sender: EventSender, receiver: Receiver<Event>) -> Result<
         SnippetDialect::Toml
     });
 
-    if let Some(previous_state) =
-        PaneruState::load_from_file(&PaneruState::default_state_file_path())
-    {
+    let state_file = PaneruState::default_state_file_path();
+    if let Some(previous_state) = PaneruState::load_from_file(&state_file) {
         app.insert_resource(previous_state);
     }
+    app.insert_resource(state::LayoutStateFile(state_file));
 
     // Overwrites the empty store `register_commands` put there, which is what
     // the mock harness keeps: only the real app reads the user's file.
@@ -1400,6 +1415,129 @@ mod tests {
             overlays_last_run(&harness),
             before_end,
             "overlay must rerun to reappear when title-bar drag ends"
+        );
+    }
+
+    fn system_ran_between<M>(
+        harness: &TestHarness,
+        schedule: impl bevy::ecs::schedule::ScheduleLabel,
+        system: impl IntoSystem<(), (), M>,
+        start: bevy::ecs::change_detection::Tick,
+        end: bevy::ecs::change_detection::Tick,
+    ) -> bool {
+        let target = IntoSystem::into_system(system).system_type();
+        let schedules = harness.app.world().resource::<Schedules>();
+        let mut systems = schedules.get(schedule).unwrap().systems().unwrap();
+        let last_run = systems
+            .find(|(_, registered)| registered.system_type() == target)
+            .map(|(_, registered)| registered.get_last_run())
+            .expect("system registered in schedule");
+        last_run.is_newer_than(start, end)
+    }
+
+    #[test]
+    fn startup_exit_does_not_panic_finish_setup_or_overwrite_saved_state() {
+        use std::sync::mpsc::channel;
+
+        use crate::events::Event;
+
+        let mut harness = TestHarness::new();
+        // Clear TestHarness's pre-seeded mock process/ExistingMarker and Config
+        // so the test mirrors a TOML startup where `finish_setup` would
+        // immediately clear `Initializing` unless gated off by `not_exiting`.
+        harness.world().remove_resource::<Config>();
+        let seeded: Vec<Entity> = harness
+            .world()
+            .query_filtered::<Entity, Or<(With<super::BProcess>, With<super::ExistingMarker>)>>()
+            .iter(harness.world())
+            .collect();
+        for entity in seeded {
+            harness.world().entity_mut(entity).despawn();
+        }
+
+        let (sender, receiver) = channel();
+        sender.send(Event::Exit).expect("send exit");
+        sender
+            .send(Event::InitialConfig(
+                Config::defaults().expect("defaults should parse"),
+            ))
+            .expect("send initial config");
+        sender.send(Event::ProcessesLoaded).expect("send loaded");
+        harness.app.insert_non_send(receiver);
+        // Supply a LayoutStateFile so the `Initializing` guard — not the
+        // absence of a file path — is what prevents `state::cleanup_on_exit`.
+        let state_path = std::env::temp_dir().join(format!(
+            "paneru-startup-exit-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        harness
+            .app
+            .insert_resource(super::state::LayoutStateFile(state_path.clone()));
+
+        let start = harness.app.world().read_change_tick();
+        harness.app.update();
+        let end = harness.app.world().read_change_tick();
+        let state_written = state_path.exists();
+        let _ = std::fs::remove_file(&state_path);
+        assert!(
+            !state_written,
+            "aborted startup must not write LayoutStateFile"
+        );
+
+        assert_eq!(harness.app.should_exit(), Some(AppExit::Success));
+        assert!(harness.world().contains_resource::<Config>());
+        assert!(
+            harness.world().contains_resource::<super::Initializing>(),
+            "finish_setup must not clear Initializing when exiting during startup"
+        );
+        assert_eq!(
+            harness
+                .world()
+                .query::<&super::BProcess>()
+                .iter(harness.world())
+                .count(),
+            0,
+            "startup exit must not spawn BProcess entities"
+        );
+        assert!(
+            system_ran_between(
+                &harness,
+                Startup,
+                super::systems::gather_initial_processes,
+                start,
+                end,
+            ),
+            "gather_initial_processes must run during Startup"
+        );
+        assert!(
+            !system_ran_between(&harness, First, super::systems::pump_events, start, end),
+            "pump_events must not run while AppExit is pending"
+        );
+        assert!(
+            !system_ran_between(&harness, Update, super::systems::finish_setup, start, end),
+            "finish_setup must not run while AppExit is pending"
+        );
+        assert!(
+            !system_ran_between(&harness, Update, super::state::cleanup_on_exit, start, end),
+            "state::cleanup_on_exit must not run and overwrite state.json during an aborted startup"
+        );
+        assert!(
+            !system_ran_between(
+                &harness,
+                Update,
+                super::state::periodic_state_save,
+                start,
+                end,
+            ),
+            "state::periodic_state_save must not run while Initializing is active"
+        );
+        assert!(
+            system_ran_between(&harness, Last, super::systems::cleanup_on_exit, start, end),
+            "systems::cleanup_on_exit must still run in Last when AppExit is pending"
         );
     }
 }
