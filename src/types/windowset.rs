@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::state::Frame;
+use crate::types::state::Frame;
 
 /// A window's id, as the accessibility layer reports it.
 pub type WinID = i32;
@@ -36,6 +36,15 @@ pub enum LayoutOp {
         window: WinID,
         workspace: u32,
         follow: bool,
+    },
+    /// Move the window's tiled column to an existing virtual workspace.
+    /// The workspace number is one-based. The column index is zero-based and
+    /// refers to the order after lifting the column from its source.
+    Place {
+        window: WinID,
+        space: u64,
+        workspace: u32,
+        index: usize,
     },
     /// Show a virtual workspace on its display.
     View { workspace: u32 },
@@ -68,6 +77,7 @@ impl LayoutOp {
             | LayoutOp::Swap(window, _)
             | LayoutOp::Unstack(window)
             | LayoutOp::MoveToWorkspace { window, .. }
+            | LayoutOp::Place { window, .. }
             | LayoutOp::SetFloating { window, .. }
             | LayoutOp::SetManaged { window, .. }
             | LayoutOp::SetWidth { window, .. }
@@ -149,6 +159,11 @@ pub struct WindowRec {
     pub app_name: String,
     pub bundle_id: String,
     pub title: String,
+    /// Accessibility role (e.g. `AXWindow`), when the window reports one.
+    pub role: Option<String>,
+    /// Accessibility subrole (e.g. `AXStandardWindow`, `AXDialog`), when the
+    /// window reports one.
+    pub subrole: Option<String>,
     /// Where it is now, in global display coordinates, when known.
     pub frame: Option<Frame>,
     /// Outside the tiling layout, positioned by hand.
@@ -771,6 +786,8 @@ mod tests {
             app_name: name.to_string(),
             bundle_id: format!("com.example.{name}"),
             title: format!("{name} window"),
+            role: Some("AXWindow".to_string()),
+            subrole: Some("AXStandardWindow".to_string()),
             frame: None,
             floating: false,
             managed: true,
@@ -825,7 +842,7 @@ mod tests {
     #[test]
     fn a_fresh_window_set_has_asked_for_nothing() {
         let set = fixture();
-        assert!(set.ops().is_empty());
+        assert_eq!(set.ops(), []);
         assert!(!set.is_transformed());
     }
 
@@ -878,7 +895,7 @@ mod tests {
 
         assert_eq!(left.ops(), vec![LayoutOp::Focus(2)]);
         assert_eq!(right.ops(), vec![LayoutOp::Focus(3)]);
-        assert!(base.ops().is_empty());
+        assert_eq!(base.ops(), []);
         assert_eq!(base.focused(), Some(1));
     }
 
@@ -1096,6 +1113,16 @@ mod tests {
                 window: 4,
                 onto: 5,
                 tabs: true
+            }
+            .target(),
+            Some(4)
+        );
+        assert_eq!(
+            LayoutOp::Place {
+                window: 4,
+                space: 7,
+                workspace: 2,
+                index: 0
             }
             .target(),
             Some(4)

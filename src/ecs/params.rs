@@ -4,7 +4,6 @@ use bevy::{
         hierarchy::ChildOf,
         query::{With, Without},
         system::{Commands, Query, Res, ResMut, Single, SystemParam},
-        world::Mut,
     },
     math::IRect,
 };
@@ -16,8 +15,8 @@ use crate::{
     config::Config,
     ecs::{
         ActiveWorkspaceMarker, Bounds, DockPosition, FlashMessage, FocusedMarker, FullWidthMarker,
-        Initializing, LayoutPosition, NativeFullscreenMarker, Position, RepositionMarker,
-        ResizeMarker, Scrolling, Unmanaged, WidthRatio, layout::LayoutStrip,
+        Initializing, LayoutPosition, NativeFullscreenMarker, PendingPositionWrite, Position,
+        RepositionMarker, ResizeMarker, Scrolling, Unmanaged, WidthRatio, layout::LayoutStrip,
     },
     manager::{Application, Display, Origin, Size, Window},
     platform::{ProcessSerialNumber, WinID},
@@ -155,34 +154,42 @@ impl ActiveDisplay<'_, '_> {
 /// It allows systems to modify the active display and its associated `LayoutStrip`s.
 #[derive(SystemParam)]
 pub struct ActiveDisplayMut<'w, 's> {
-    strip: Single<'w, 's, &'static mut LayoutStrip, With<ActiveWorkspaceMarker>>,
+    strip: Single<'w, 's, (&'static mut LayoutStrip, Entity), With<ActiveWorkspaceMarker>>,
     /// The single active `Display` component, marked with `ActiveDisplayMarker`.
     display: Single<
         'w,
         's,
-        (&'static mut Display, Entity, Option<&'static DockPosition>),
+        (&'static Display, Entity, Option<&'static DockPosition>),
         With<ActiveDisplayMarker>,
     >,
     /// A query for all other `Display` components that are not marked as active.
-    other_displays: Query<'w, 's, &'static mut Display, Without<ActiveDisplayMarker>>,
+    other_displays: Query<'w, 's, &'static Display, Without<ActiveDisplayMarker>>,
 }
 
 impl ActiveDisplayMut<'_, '_> {
     pub fn display(&self) -> &Display {
-        &self.display.0
+        self.display.0
     }
 
     pub fn dock(&self) -> Option<&DockPosition> {
         self.display.2
     }
 
-    /// Returns an iterator over mutable references to all other displays (non-active).
-    pub fn other(&mut self) -> impl Iterator<Item = Mut<'_, Display>> {
-        self.other_displays.iter_mut()
+    /// Returns an iterator over immutable references to all other displays (non-active).
+    pub fn other(&self) -> impl Iterator<Item = &Display> {
+        self.other_displays.iter()
+    }
+
+    pub fn strip(&self) -> &LayoutStrip {
+        &self.strip.0
     }
 
     pub fn active_strip(&mut self) -> &mut LayoutStrip {
-        &mut self.strip
+        &mut self.strip.0
+    }
+
+    pub fn active_strip_entity(&self) -> Entity {
+        self.strip.1
     }
 
     /// Returns the `CGRect` representing the bounds of the active display.
@@ -197,24 +204,122 @@ impl ActiveDisplayMut<'_, '_> {
     }
 }
 
+/// Queries indicating layout geometry is actively changing on screen.
+///
+/// Kept separate from [`FrameActivity`] so `Send` systems (such as subscription
+/// broadcasting) can observe layout motion without pulling in `NonSend`
+/// resources like [`OverviewManager`] or unrelated OSD [`FlashMessage`]s.
+#[derive(SystemParam)]
+pub struct LayoutMotion<'w, 's> {
+    repositioning: Query<'w, 's, (), With<RepositionMarker>>,
+    resizing: Query<'w, 's, (), With<ResizeMarker>>,
+    scrolling: Query<'w, 's, (), With<Scrolling>>,
+    writing: Query<'w, 's, (), With<PendingPositionWrite>>,
+    drag: Option<Res<'w, crate::ecs::drag::WindowDrag>>,
+}
+
+impl LayoutMotion<'_, '_> {
+    /// Returns `true` while any layout strip or window is animating,
+    /// scrolling, or edge-scrolling, or an app has yet to apply a move (used
+    /// to pace display frames).
+    pub fn is_animating(&self) -> bool {
+        self.layout_is_changing() || !self.writing.is_empty()
+    }
+
+    /// Returns `true` while the layout itself still moves, whether or not the
+    /// apps have caught up with it.
+    pub fn layout_is_changing(&self) -> bool {
+        !self.repositioning.is_empty()
+            || !self.resizing.is_empty()
+            || !self.scrolling.is_empty()
+            || self.drag.as_ref().is_some_and(|drag| drag.edge_scrolling())
+    }
+
+    /// Returns `true` while window geometry is actively in motion, including
+    /// an in-progress manual window drag.
+    pub fn is_moving(&self) -> bool {
+        self.is_animating() || self.drag.as_ref().is_some_and(|drag| drag.dragging())
+    }
+}
+
+type VerifyingPositions<'w, 's> = Query<
+    'w,
+    's,
+    (),
+    (
+        With<crate::ecs::VerifyWindowPosition>,
+        Without<RepositionMarker>,
+        Without<PendingPositionWrite>,
+        Without<Unmanaged>,
+    ),
+>;
+
 /// Markers indicating something on screen is still animating; used by the
 /// event pump to decide how long it may sleep.
 #[derive(SystemParam)]
 pub struct FrameActivity<'w, 's> {
-    repositioning: Query<'w, 's, (), With<RepositionMarker>>,
-    resizing: Query<'w, 's, (), With<ResizeMarker>>,
-    scrolling: Query<'w, 's, (), With<Scrolling>>,
+    layout_motion: LayoutMotion<'w, 's>,
+    verifying_positions: VerifyingPositions<'w, 's>,
     flash_messages: Query<'w, 's, (), With<FlashMessage>>,
+    overview: Option<bevy::ecs::system::NonSend<'w, crate::overview::view::OverviewManager>>,
+    pending_desktop_ops: Option<Res<'w, crate::ecs::desktop::PendingDesktopOps>>,
+    pending_same_app_focus: Option<Res<'w, crate::ecs::focus::PendingSameAppFocus>>,
+    pending_viewport_refresh: Option<Res<'w, crate::ecs::display::PendingViewportRefresh>>,
+    time: Option<Res<'w, bevy::time::Time>>,
 }
 
 impl FrameActivity<'_, '_> {
+    /// Returns `true` only while the layout itself is stepping frames.
+    /// Pending async position writes wake the loop via `EventLoopWaker` when
+    /// they land instead of spinning `CVDisplayLink`.
+    pub fn has_layout_motion(&self) -> bool {
+        self.layout_motion.layout_is_changing()
+    }
+
+    /// Returns `true` while any window is still awaiting a post-refresh position check.
+    pub fn is_verifying(&self) -> bool {
+        !self.verifying_positions.is_empty()
+    }
+
     /// Returns `true` while any window is being moved, resized or scrolled, or
     /// a flash message is on screen — i.e. while frames still need drawing.
     pub fn mid_frame(&self) -> bool {
-        !self.repositioning.is_empty()
-            || !self.resizing.is_empty()
-            || !self.scrolling.is_empty()
+        self.has_layout_motion()
             || !self.flash_messages.is_empty()
+            || self
+                .overview
+                .as_ref()
+                .is_some_and(|overview| overview.has_pending_deadline())
+    }
+
+    /// Maximum event-pump sleep (in ms) while waiting for an async `WMBridge`
+    /// desktop mutation to confirm.
+    pub fn desktop_poll_timeout_ms(&self) -> Option<u32> {
+        self.pending_desktop_ops
+            .as_ref()
+            .is_some_and(|pending| !pending.is_empty())
+            .then_some(
+                u32::try_from(crate::ecs::desktop::DESKTOP_POLL_INTERVAL.as_millis()).unwrap_or(50),
+            )
+    }
+
+    /// Maximum event-pump sleep (in ms) while waiting for the delayed second
+    /// half of a same-app `focus_without_raise` switch.
+    pub fn pending_focus_timeout_ms(&self) -> Option<u32> {
+        let pending = self.pending_same_app_focus.as_ref()?;
+        let now = self
+            .time
+            .as_ref()
+            .map_or(std::time::Duration::ZERO, |time| time.elapsed());
+        Some(pending.remaining_ms(now))
+    }
+
+    /// Maximum event-pump sleep (in ms) while waiting to re-read display
+    /// viewport properties after a Dock or menu bar change notification.
+    pub fn pending_viewport_refresh_timeout_ms(&self) -> Option<u32> {
+        self.pending_viewport_refresh
+            .as_ref()
+            .map(|pending| pending.remaining_ms())
     }
 }
 
@@ -257,17 +362,7 @@ pub struct Windows<'w, 's> {
         ),
     >,
     focus: Query<'w, 's, (&'static Window, Entity), With<FocusedMarker>>,
-    previous_size: Query<
-        'w,
-        's,
-        (
-            &'static Window,
-            Entity,
-            &'static WidthRatio,
-            &'static FullWidthMarker,
-        ),
-        With<FullWidthMarker>,
-    >,
+    previous_size: Query<'w, 's, &'static FullWidthMarker>,
     positions: WindowPlacements<'w, 's>,
 }
 
@@ -286,6 +381,13 @@ impl Windows<'_, '_> {
 
     pub fn get(&self, entity: Entity) -> Option<&Window> {
         self.get_all(entity).map(|(window, _, _, _)| window)
+    }
+
+    pub fn parent(&self, entity: Entity) -> Option<Entity> {
+        self.all
+            .get(entity)
+            .ok()
+            .map(|(_, _, child, _)| child.parent())
     }
 
     pub fn find(&self, window_id: WinID) -> Option<(&Window, Entity)> {
@@ -325,16 +427,25 @@ impl Windows<'_, '_> {
             })
     }
 
-    pub fn full_width(&self, entity: Entity) -> Option<&FullWidthMarker> {
-        self.previous_size
-            .get(entity)
-            .map(|(_, _, _, marker)| marker)
-            .ok()
+    pub fn floating_iter(&self) -> impl Iterator<Item = (&Window, Entity)> {
+        self.all
+            .iter()
+            .filter_map(|(window, entity, _, unmanaged)| {
+                matches!(unmanaged, Some(Unmanaged::Floating)).then_some((window, entity))
+            })
     }
 
-    pub fn psn(&self, window_id: WinID, apps: &Query<&Application>) -> Option<ProcessSerialNumber> {
-        self.find_parent(window_id)
-            .and_then(|(_, _, parent)| apps.get(parent).ok())
+    pub fn full_width(&self, entity: Entity) -> Option<&FullWidthMarker> {
+        self.previous_size.get(entity).ok()
+    }
+
+    pub fn psn_of(
+        &self,
+        entity: Entity,
+        apps: &Query<&Application>,
+    ) -> Option<ProcessSerialNumber> {
+        self.parent(entity)
+            .and_then(|parent| apps.get(parent).ok())
             .map(|app| app.psn())
     }
 
@@ -350,6 +461,12 @@ impl Windows<'_, '_> {
             .get(entity)
             .ok()
             .map(|(_, _, size, _, _, _)| size.0)
+    }
+
+    pub fn is_resizing(&self, entity: Entity) -> bool {
+        self.positions
+            .get(entity)
+            .is_ok_and(|(_, _, _, _, _, resize)| resize.is_some())
     }
 
     pub fn width_ratio(&self, entity: Entity) -> Option<f64> {

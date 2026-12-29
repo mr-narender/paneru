@@ -3,26 +3,26 @@ use accessibility_sys::{
 };
 use bevy::ecs::resource::Resource;
 use bevy::math::{IRect, IVec2};
+use bevy::tasks::{AsyncComputeTaskPool, Task};
 use core::ptr::NonNull;
 use derive_more::{DerefMut, with_trait::Deref};
 use mockall::automock;
 use notify::{RecursiveMode, Watcher};
 use objc2_core_foundation::{
-    CFArray, CFDictionary, CFMutableData, CFNumber, CFNumberType, CFRetained, CFString, CFType,
-    CGPoint, CGRect, CGSize, kCFBooleanTrue,
+    CFDictionary, CFMutableData, CFNumber, CFNumberType, CFRetained, CFString, CFType, CGPoint,
+    CGRect, CGSize, kCFBooleanTrue,
 };
 use objc2_core_graphics::{
     CGAssociateMouseAndMouseCursorPosition, CGDirectDisplayID, CGDisplayBounds,
-    CGGetActiveDisplayList, CGWarpMouseCursorPosition, CGWindowListCopyWindowInfo,
-    CGWindowListOption, kCGNullWindowID, kCGWindowNumber,
+    CGWarpMouseCursorPosition, CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID,
+    kCGWindowNumber,
 };
 use std::path::Path;
-use std::ptr::null_mut;
 use std::slice::from_raw_parts_mut;
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use stdext::function_name;
-use tracing::{Level, debug, error, instrument, trace, warn};
+use tracing::{Level, debug, error, info, instrument, trace, warn};
 
 use crate::config::Config;
 use crate::errors::{Error, Result};
@@ -33,19 +33,23 @@ use crate::util::{AXUIWrapper, MacResult, create_array, round_px, symlink_target
 use app::ApplicationOS;
 pub use app::{Application, ApplicationApi};
 pub use display::Display;
+pub use position_writer::PositionWriter;
 pub use process::{Process, ProcessApi};
 pub use skylight::AXUIElementCopyAttributeValue;
 use skylight::{
-    _AXUIElementCreateWithRemoteToken, SLSCopyActiveMenuBarDisplayIdentifier,
-    SLSCopyAssociatedWindows, SLSCopyManagedDisplaySpaces, SLSCopyWindowsWithOptionsAndTags,
-    SLSFindWindowAndOwner, SLSGetConnectionIDForPSN, SLSGetCurrentCursorLocation,
-    SLSGetDisplayMenubarHeight, SLSGetSpaceManagementMode, SLSMainConnectionID,
+    _AXUIElementCreateWithRemoteToken, SLSConnectionGetPID, SLSCopyActiveMenuBarDisplayIdentifier,
+    SLSCopyWindowsWithOptionsAndTags, SLSFindWindowAndOwner, SLSGetConnectionIDForPSN,
+    SLSGetCurrentCursorLocation, SLSGetSpaceManagementMode, SLSGetWindowOwner, SLSMainConnectionID,
     SLSManagedDisplayGetCurrentSpace, SLSSpaceGetType, SLSWindowIsOrderedIn,
     SLSWindowIteratorAdvance, SLSWindowIteratorGetAttributes, SLSWindowIteratorGetParentID,
     SLSWindowIteratorGetTags, SLSWindowIteratorGetWindowID, SLSWindowQueryResultCopyWindows,
     SLSWindowQueryWindows,
 };
 pub use windows::{Window, WindowApi, WindowOS, WindowPadding, ax_window_id, try_ax_window_id};
+pub(crate) use windows::{
+    enhanced_ui_restore_pending, forget_enhanced_ui_state, next_enhanced_ui_restore_timeout_ms,
+    restore_deferred_enhanced_ui,
+};
 
 #[cfg(test)]
 pub use process::MockProcessApi;
@@ -54,8 +58,10 @@ pub use windows::MockWindowApi;
 
 pub(crate) mod app;
 mod display;
+pub mod position_writer;
 mod process;
 mod skylight;
+pub mod spaces;
 mod windows;
 
 pub type Origin = IVec2;
@@ -74,8 +80,20 @@ pub fn size_from(size: CGSize) -> Size {
 }
 
 pub fn irect_from(rect: CGRect) -> IRect {
-    let mid = rect.mid();
-    IRect::from_center_size(origin_from(mid), size_from(rect.size))
+    let origin = origin_from(rect.origin);
+    IRect::from_corners(origin, origin + size_from(rect.size))
+}
+
+#[cfg(test)]
+mod geometry_tests {
+    use super::*;
+
+    #[test]
+    fn odd_sized_ax_frame_keeps_its_origin_and_size() {
+        let frame = CGRect::new(CGPoint::new(0.0, 20.0), CGSize::new(399.0, 701.0));
+
+        assert_eq!(irect_from(frame), IRect::new(0, 20, 399, 721));
+    }
 }
 
 /// Defines the interface for a window manager, abstracting OS-specific operations.
@@ -91,22 +109,17 @@ pub trait WindowManagerApi: Send + Sync {
     ///
     /// `Ok(Application)` if the application is successfully created, otherwise `Err(Error)`.
     fn new_application(&self, process: &dyn ProcessApi) -> Result<Application>;
-    /// Retrieves a list of window IDs associated with a parent window.
-    ///
-    /// # Arguments
-    ///
-    /// * `window_id` - The `WinID` of the parent window.
-    ///
-    /// # Returns
-    ///
-    /// A `Vec<WinID>` containing the IDs of associated child windows.
-    fn get_associated_windows(&self, window_id: WinID) -> Vec<WinID>;
+    /// Asks the app one accessibility question on a worker thread. Resolves to
+    /// `false` when the app did not answer within the messaging timeout.
+    fn probe_accessibility(&self, pid: Pid) -> Task<bool>;
     /// Retrieves a list of all currently present displays.
     ///
     /// # Returns
     ///
     /// A `Vec<Display>` containing `Display` objects for all present displays.
     fn present_displays(&self) -> Vec<(Display, Vec<WorkspaceId>)>;
+    /// Returns the UUID of a display, which stays the same when the display reconnects.
+    fn display_uuid(&self, display_id: CGDirectDisplayID) -> Option<String>;
     /// Retrieves the `CGDirectDisplayID` of the active menu bar display.
     ///
     /// # Returns
@@ -171,6 +184,11 @@ pub trait WindowManagerApi: Send + Sync {
     fn windows_in_workspace(&self, space_id: WorkspaceId) -> Result<Vec<WinID>>;
     /// Returns `true` when a window is no longer ordered into the window list.
     fn window_is_unordered(&self, window_id: WinID) -> bool;
+    /// Returns `true` when the macOS login session is locked.
+    fn screen_locked(&self) -> bool;
+    /// Returns `true` when macOS reports no active displays or any display with
+    /// no spaces yet (e.g. mid-reconfiguration or lid-closed transition).
+    fn displays_unsettled(&self) -> bool;
 
     /// Sends an `Event::Exit` to the event loop, signaling the application to quit.
     ///
@@ -185,15 +203,33 @@ pub trait WindowManagerApi: Send + Sync {
     /// or `None` if the position cannot be determined.
     fn cursor_position(&self) -> Option<CGPoint>;
 
+    /// Returns the currently held pointer modifier keys from the HID session state.
+    fn current_modifiers(&self) -> crate::platform::Modifiers;
+
     fn dim_windows(&self, windows: &[WinID], level: f32);
 
     fn windows_on_screen(&self) -> Option<Vec<WinID>>;
+
+    /// Returns the process that owns a window, as the window server has it:
+    /// asks no application, so an unresponsive one can't stall the caller.
+    fn window_owner(&self, window_id: WinID) -> Option<Pid>;
 }
 
 /// `WindowManager` is a Bevy resource that holds a boxed `WindowManagerApi` trait object.
 /// It allows for dynamic dispatch to the OS-specific window management implementation.
 #[derive(Deref, DerefMut, Resource)]
 pub struct WindowManager(pub Box<dyn WindowManagerApi>);
+
+impl WindowManager {
+    /// Returns `true` while the macOS session is locked or display/space
+    /// topology has not settled (no active displays, or a display with no
+    /// spaces yet). Checks the cheap session lock flag before querying display
+    /// spaces.
+    #[must_use]
+    pub fn screen_locked_or_displays_unsettled(&self) -> bool {
+        self.0.screen_locked() || self.0.displays_unsettled()
+    }
+}
 
 /// `WindowManagerOS` is the macOS-specific implementation of the `WindowManagerApi` trait.
 /// It directly interacts with the macOS `SkyLight` and Accessibility APIs to manage windows.
@@ -224,70 +260,6 @@ impl WindowManagerOS {
             event_sender,
             resolver,
         }
-    }
-
-    /// Retrieves a list of space IDs for a given display UUID.
-    /// It queries the `SkyLight` API for managed display spaces and filters by the provided UUID.
-    ///
-    /// # Arguments
-    ///
-    /// * `uuid` - A reference to the `CFString` representing the display's UUID.
-    ///
-    /// # Returns
-    ///
-    /// `Ok(Vec<u64>)` with the list of space IDs if successful, otherwise `Err(Error)` if the spaces cannot be retrieved or the display is not found.
-    fn display_space_list(&self, uuid: &CFString) -> Result<Vec<WorkspaceId>> {
-        let display_spaces = NonNull::new(unsafe { SLSCopyManagedDisplaySpaces(self.main_cid) })
-            .map(|ptr| unsafe { CFRetained::from_raw(ptr) })
-            .ok_or(Error::PermissionDenied(format!(
-                "can not copy managed display spaces for {}.",
-                self.main_cid
-            )))?;
-        let uuid = uuid.to_string();
-
-        let display = display_spaces.iter().find(|display| {
-            let identifier = display
-                .get(&CFString::from_static_str("Display Identifier"))
-                .map(|name| name.to_string());
-            identifier.is_some_and(|identifier| {
-                // FIXME: Sometimes the main display simply has the name 'Main'.
-                identifier == "Main" || identifier == uuid
-            })
-        });
-        let Some(display) = display else {
-            return Err(Error::PermissionDenied(format!(
-                "could not get any displays for {}",
-                self.main_cid
-            )));
-        };
-        debug!("found display with uuid '{uuid}'");
-
-        let display = unsafe {
-            display.cast_unchecked::<CFString, CFArray<CFDictionary<CFString, CFNumber>>>()
-        };
-        let Some(spaces) = display.get(&CFString::from_static_str("Spaces")) else {
-            return Err(Error::PermissionDenied(format!(
-                "could not get any spaces for display '{uuid}'",
-            )));
-        };
-
-        let spaces = spaces
-            .iter()
-            .filter_map(|space| {
-                space
-                    .get(&CFString::from_static_str("id64"))
-                    .and_then(|id| id.as_i64().and_then(|value| u64::try_from(value).ok()))
-            })
-            .collect::<Vec<WorkspaceId>>();
-        debug!(
-            "spaces [{}]",
-            spaces
-                .iter()
-                .map(|id| format!("{id}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        Ok(spaces)
     }
 
     /// Retrieves the UUID of the active menu bar display.
@@ -335,13 +307,8 @@ impl WindowManagerApi for WindowManagerOS {
         .map(|app| Application::new(Box::new(app)))
     }
 
-    /// Returns child windows of the main window.
-    #[instrument(level = Level::TRACE, skip(self), ret)]
-    fn get_associated_windows(&self, window_id: WinID) -> Vec<WinID> {
-        trace!("for window {window_id}");
-        let windows =
-            unsafe { CFRetained::from_raw(SLSCopyAssociatedWindows(self.main_cid, window_id)) };
-        windows.into_iter().filter_map(|id| id.as_i32()).collect()
+    fn probe_accessibility(&self, pid: Pid) -> Task<bool> {
+        AsyncComputeTaskPool::get().spawn(async move { app::answers_accessibility(pid) })
     }
 
     /// Retrieves a list of all currently present displays, along with their associated spaces.
@@ -350,32 +317,36 @@ impl WindowManagerApi for WindowManagerOS {
     ///
     /// A `Vec<Self>` containing `Display` objects for all present displays.
     #[instrument(level = Level::DEBUG, skip_all, ret)]
+    fn display_uuid(&self, display_id: CGDirectDisplayID) -> Option<String> {
+        Display::uuid_from_id(display_id)
+            .ok()
+            .map(|uuid| uuid.to_string())
+    }
+
     fn present_displays(&self) -> Vec<(Display, Vec<WorkspaceId>)> {
-        let mut count = 0u32;
-        unsafe {
-            CGGetActiveDisplayList(0, null_mut(), &raw mut count);
-        }
-        if count < 1 {
+        let displays = spaces::bridge::active_display_ids();
+        if displays.is_empty() {
             return vec![];
         }
-        let mut displays = Vec::with_capacity(count.try_into().unwrap());
-        unsafe {
-            CGGetActiveDisplayList(count, displays.as_mut_ptr(), &raw mut count);
-            displays.set_len(count.try_into().unwrap());
-        }
+        let Some(census) =
+            spaces::bridge::read_managed_display_spaces_for_displays(self.main_cid, &displays)
+                .inspect_err(|err| warn!("unable to read managed display spaces: {err}"))
+                .ok()
+        else {
+            return vec![];
+        };
         displays
             .into_iter()
             .filter_map(|id| {
+                let workspaces: Vec<WorkspaceId> = census
+                    .display(id)
+                    .map(|d| d.spaces.iter().map(|s| s.id.get()).collect())?;
                 let bounds = CGDisplayBounds(id);
-                let mut menubar_height: u32 = 0;
-                unsafe { SLSGetDisplayMenubarHeight(id, &raw mut menubar_height) };
+                let menubar_height = Display::system_menubar_height(id);
                 debug!("menubar height: {menubar_height}");
-                let workspaces = Display::uuid_from_id(id)
-                    .and_then(|uuid| self.display_space_list(uuid.as_ref()))
-                    .ok()?;
 
                 Some((
-                    Display::new(id, irect_from(bounds), menubar_height.cast_signed()),
+                    Display::new(id, irect_from(bounds), menubar_height),
                     workspaces,
                 ))
             })
@@ -529,6 +500,26 @@ impl WindowManagerApi for WindowManagerOS {
         ordered_status == 0 && ordered_in == 0
     }
 
+    fn screen_locked(&self) -> bool {
+        screen_is_locked()
+    }
+
+    fn displays_unsettled(&self) -> bool {
+        let displays = spaces::bridge::active_display_ids();
+        if displays.is_empty() {
+            return true;
+        }
+        let Ok(census) =
+            spaces::bridge::read_managed_display_spaces_for_displays(self.main_cid, &displays)
+                .inspect_err(|err| warn!("unable to read managed display spaces: {err}"))
+        else {
+            return true;
+        };
+        displays
+            .into_iter()
+            .any(|id| census.display(id).is_none_or(|d| d.spaces.is_empty()))
+    }
+
     fn quit(&self) -> Result<()> {
         self.event_sender.send(Event::Exit)
     }
@@ -541,6 +532,10 @@ impl WindowManagerApi for WindowManagerOS {
         Some(cursor)
     }
 
+    fn current_modifiers(&self) -> crate::platform::Modifiers {
+        crate::platform::input::current_pointer_modifiers()
+    }
+
     fn setup_config_watcher(&self, path: &Path) -> Result<Box<dyn Watcher>> {
         let setup = notify::Config::default()
             .with_poll_interval(Duration::from_secs(3))
@@ -549,7 +544,7 @@ impl WindowManagerApi for WindowManagerOS {
         let symlink = symlink_target(path);
 
         let mut watcher = if let Some(symlink) = symlink {
-            setup.with_follow_symlinks(true);
+            let setup = setup.with_follow_symlinks(true).with_compare_contents(true);
             let mut watcher = notify::PollWatcher::new(config_handler, setup)?;
             debug!("watching symlink target {} for changes.", symlink.display());
             watcher.watch(&symlink, RecursiveMode::NonRecursive)?;
@@ -594,6 +589,18 @@ impl WindowManagerApi for WindowManagerOS {
                 })
                 .collect::<Vec<_>>()
         })
+    }
+
+    fn window_owner(&self, window_id: WinID) -> Option<Pid> {
+        let mut connection: ConnID = 0;
+        unsafe { SLSGetWindowOwner(self.main_cid, window_id, &mut connection) }
+            .to_result(function_name!())
+            .ok()?;
+        let mut pid: Pid = 0;
+        unsafe { SLSConnectionGetPID(connection, &mut pid) }
+            .to_result(function_name!())
+            .ok()?;
+        (pid != 0).then_some(pid)
     }
 }
 
@@ -670,21 +677,33 @@ fn window_iterator_for_connection(
         )));
     }
 
-    let query = unsafe {
-        CFRetained::from_raw(SLSWindowQueryWindows(
-            main_cid,
-            &raw const *window_list_ref,
-            count,
+    let query_ptr = NonNull::new(unsafe {
+        SLSWindowQueryWindows(main_cid, &raw const *window_list_ref, count)
+    })
+    .ok_or_else(|| {
+        Error::InvalidInput(format!(
+            "{}: nullptr returned from SLSWindowQueryWindows.",
+            function_name!()
         ))
-    };
-    Ok(unsafe { CFRetained::from_raw(SLSWindowQueryResultCopyWindows(query.deref().into())) })
+    })?;
+    let query = unsafe { CFRetained::from_raw(query_ptr) };
+    let iter_ptr = NonNull::new(unsafe { SLSWindowQueryResultCopyWindows(query.deref().into()) })
+        .ok_or_else(|| {
+        Error::InvalidInput(format!(
+            "{}: nullptr returned from SLSWindowQueryResultCopyWindows.",
+            function_name!()
+        ))
+    })?;
+    Ok(unsafe { CFRetained::from_raw(iter_ptr) })
 }
 
 pub fn window_iterator_for_id(window_id: WinID) -> Option<CFRetained<CFType>> {
     let cid = unsafe { SLSMainConnectionID() };
     let windows = create_array(&[window_id], CFNumberType::SInt32Type).ok()?;
-    let query = unsafe { CFRetained::from_raw(SLSWindowQueryWindows(cid, &raw const *windows, 1)) };
-    Some(unsafe { CFRetained::from_raw(SLSWindowQueryResultCopyWindows(query.deref().into())) })
+    let query_ptr = NonNull::new(unsafe { SLSWindowQueryWindows(cid, &raw const *windows, 1) })?;
+    let query = unsafe { CFRetained::from_raw(query_ptr) };
+    let iter_ptr = NonNull::new(unsafe { SLSWindowQueryResultCopyWindows(query.deref().into()) })?;
+    Some(unsafe { CFRetained::from_raw(iter_ptr) })
 }
 
 /// Determines if a window is valid based on its parent ID, attributes, and tags.
@@ -892,6 +911,12 @@ pub fn check_ax_privilege() -> bool {
     unsafe { AXIsProcessTrusted() }
 }
 
+/// Whether the login session's screen is locked. While it is, Accessibility
+/// answers for no application's windows, so a scan then finds none.
+pub fn screen_is_locked() -> bool {
+    spaces::bridge::current_session_screen_locked()
+}
+
 /// Requests Accessibility privileges once through the native macOS prompt.
 ///
 /// Subsequent permission polling must use [`check_ax_privilege`] so the system
@@ -905,6 +930,39 @@ pub fn request_ax_privilege() -> bool {
         let values = [kCFBooleanTrue.unwrap()];
         let opts = CFDictionary::from_slices(&keys, &values);
         AXIsProcessTrustedWithOptions((&raw const *opts).cast())
+    }
+}
+
+/// Resets the TCC Accessibility entry for Paneru (`com.github.karinushka.paneru`).
+///
+/// Rebuilding the binary or switching between Homebrew and Cargo changes the
+/// ad-hoc code-signing hash (`cdhash`), leaving a stale TCC entry that
+/// prevents macOS from honoring the existing toggle or re-displaying the
+/// system prompt until the entry is cleared.
+pub fn reset_ax_privilege() -> bool {
+    match std::process::Command::new("/usr/bin/tccutil")
+        .args(["reset", "Accessibility", crate::platform::service::ID])
+        .output()
+    {
+        Ok(output) if output.status.success() => {
+            info!(
+                bundle_id = crate::platform::service::ID,
+                "reset TCC Accessibility entry"
+            );
+            true
+        }
+        Ok(output) => {
+            warn!(
+                status = %output.status,
+                stderr = %String::from_utf8_lossy(&output.stderr).trim(),
+                "tccutil reset Accessibility failed"
+            );
+            false
+        }
+        Err(error) => {
+            warn!(%error, "unable to run tccutil to reset Accessibility entry");
+            false
+        }
     }
 }
 

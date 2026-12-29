@@ -1,11 +1,15 @@
 use std::time::Duration;
 
-use bevy::app::PreUpdate;
+use bevy::app::{PostUpdate, PreUpdate};
 use bevy::ecs::entity::{Entity, EntityHashSet};
 use bevy::ecs::hierarchy::ChildOf;
-use bevy::ecs::message::MessageReader;
-use bevy::ecs::query::{Has, With, Without};
-use bevy::ecs::system::{Commands, Query, Res, Single};
+use bevy::ecs::lifecycle::Add;
+use bevy::ecs::message::{MessageReader, MessageWriter};
+use bevy::ecs::observer::On;
+use bevy::ecs::query::{Has, Or, With, Without};
+use bevy::ecs::schedule::common_conditions::{on_message, resource_changed};
+use bevy::ecs::schedule::{IntoScheduleConfigs as _, SystemCondition};
+use bevy::ecs::system::{Commands, Query, Res, ResMut, Single, SystemParam};
 use bevy::math::IRect;
 use tracing::{Level, instrument};
 use tracing::{debug, error, info};
@@ -14,26 +18,28 @@ mod query;
 
 use crate::config::Config;
 use crate::config::snippet::{RuleSubject, SnippetDialect, window_rule_snippet};
-use crate::ecs::display::FloatingLayer;
-use crate::ecs::focus::FocusHistory;
+use crate::ecs::drag::ColumnInTransit;
+use crate::ecs::focus::{FocusHistory, PageHapticRequest, PromoteFloatingLayer};
 use crate::ecs::layout::{
     Column, LayoutStrip, MIN_WINDOW_HEIGHT, StackItem, clamp_origin_to_viewport, strip_signature,
 };
+use crate::ecs::overview::{OverviewInput, OverviewKeyboard};
 use crate::ecs::params::{ActiveDisplay, ActiveDisplayMut, Windows};
+use crate::ecs::scroll::{PageFocusRequest, PageGestureState, PageInFlight};
 use crate::ecs::{
-    ActiveDisplayMarker, ActiveWorkspaceMarker, Bounds, DockPosition, FocusedMarker,
-    FullWidthMarker, ManualStripOffset, NativeFullscreenMarker, RaiseWindow, SelectedVirtualMarker,
+    ActiveDisplayMarker, ActiveWorkspaceMarker, AwaitResize, Bounds, DockPosition, FocusedMarker,
+    FullWidthMarker, ManualStripOffset, NativeFullscreenMarker, Position, RaiseWindow,
+    RepositionMarker, ResizeAnchor, ResizeMarker, Scrolling, SelectedVirtualMarker,
     SendMessageTrigger, SpawnCommandsExt, Timeout, Unmanaged,
 };
-use crate::events::Event;
+use crate::events::{Event, InputEvent};
 use crate::manager::{Application, Display, Origin, Size, Window, WindowManager, origin_from};
 use crate::platform::WorkspaceId;
 use crate::util::round_px;
 
-// The command vocabulary itself lives in the `paneru-command` crate, shared with
-// the Lua API in `crates/lua-api` so every host speaks the same types.
-pub use paneru_shared_types::commands::{
-    Command, Direction, MouseMove, MoveFocus, Operation, ResizeDirection,
+pub use crate::types::commands::{
+    Command, DesktopAssignTarget, DesktopOperation, DesktopPinTarget, DesktopTarget, Direction,
+    MouseMove, MoveFocus, Operation, ResizeDirection,
 };
 
 /// The strips that are selected on their display but not the one on screen —
@@ -41,7 +47,7 @@ pub use paneru_shared_types::commands::{
 type OffscreenStrips<'w, 's> = Query<
     'w,
     's,
-    (&'static mut LayoutStrip, &'static ChildOf),
+    (Entity, &'static mut LayoutStrip, &'static ChildOf),
     (With<SelectedVirtualMarker>, Without<ActiveWorkspaceMarker>),
 >;
 
@@ -60,17 +66,107 @@ type StripsWithVisibility<'w, 's> = Query<
     ),
 >;
 
+/// Current position, any pending reposition target, and scroll state for each `LayoutStrip`.
+type StripPositions<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Position,
+        Option<&'static RepositionMarker>,
+        Option<&'static Scrolling>,
+    ),
+    With<LayoutStrip>,
+>;
+
+#[derive(SystemParam)]
+struct PagingFocusParams<'w, 's> {
+    page_requests: MessageReader<'w, 's, PageFocusRequest>,
+    page_state: ResMut<'w, PageGestureState>,
+    config: Res<'w, Config>,
+    strip_positions: StripPositions<'w, 's>,
+    haptics: MessageWriter<'w, PageHapticRequest>,
+    focus_history: Option<Res<'w, FocusHistory>>,
+}
+
+impl PagingFocusParams<'_, '_> {
+    fn read_focus_request(&mut self, overview_owns_input: bool) -> Option<Direction> {
+        let dispatched = matches!(self.page_state.in_flight, Some(PageInFlight::Dispatched));
+        if overview_owns_input {
+            self.page_requests.clear();
+            if dispatched {
+                self.page_state.in_flight = None;
+            }
+            return None;
+        }
+        let generation = self.page_state.generation;
+        self.page_requests
+            .read()
+            .find(|request| dispatched && request.generation == generation)
+            .map(|request| request.direction.clone())
+    }
+}
+
+/// Returns a strip's target `y` coordinate: its pending `RepositionMarker`
+/// destination while animating, or its current `Position` when stationary.
+fn strip_target_y(strip_entity: Entity, strips: &StripPositions) -> Option<i32> {
+    strips
+        .get(strip_entity)
+        .ok()
+        .map(|(position, moving, _)| moving.map_or(position.0.y, |RepositionMarker(to)| to.y))
+}
+
 pub fn register_commands(app: &mut bevy::app::App) {
-    // Registered here (not with the Lua systems) so it's exercised by the mock
-    // harness without a running interpreter.
-    #[cfg(feature = "lua")]
-    app.add_systems(PreUpdate, crate::ecs::layout_ops::apply_layout_ops);
+    app.init_resource::<crate::menubar::MenuBarVisibility>()
+        .add_systems(
+            PreUpdate,
+            crate::menubar::menu_bar_command_handler
+                .in_set(crate::ecs::PreUpdateSet::Dispatch)
+                .run_if(on_message::<Event>),
+        )
+        .add_systems(
+            PostUpdate,
+            crate::menubar::save_menu_bar_preference
+                .in_set(crate::ecs::PostUpdateSet::Bookkeeping)
+                .run_if(resource_changed::<crate::menubar::MenuBarVisibility>),
+        );
+    // Registered here (not with the Lua systems) and in every build: an IPC
+    // client's `Request::WindowSetApply` / `Request::Apply` needs no embedded
+    // interpreter, and the mock harness exercises it without one.
+    app.add_message::<crate::ecs::layout_ops::LayoutOpsProcessed>();
+    app.add_systems(
+        PreUpdate,
+        crate::ecs::layout_ops::apply_layout_ops
+            .in_set(crate::ecs::PreUpdateSet::Dispatch)
+            .run_if(on_message::<Event>),
+    );
+    app.init_resource::<crate::ecs::layout_ops::LayoutWaiters>();
+    app.add_systems(
+        PostUpdate,
+        crate::ecs::layout_ops::answer_layout_waiters
+            .in_set(crate::ecs::PostUpdateSet::Bookkeeping)
+            .run_if(
+                // This reader's cursor is the condition's own, so reading here
+                // leaves the system's events to it.
+                |mut events: MessageReader<Event>,
+                 pending: Res<crate::ecs::layout_ops::LayoutWaiters>| {
+                    !pending.is_empty()
+                        || events
+                            .read()
+                            .any(|event| matches!(event, Event::AwaitLayout { .. }))
+                },
+            ),
+    );
 
     query::register_query_commands(app);
     // Empty store so the mock harness and saveless runs still have one to
     // answer from; the real app overwrites it from disk.
     app.init_resource::<crate::ecs::script_state::ScriptStateStore>();
-    app.add_systems(PreUpdate, crate::ecs::script_state::script_state_handler);
+    app.add_systems(
+        PreUpdate,
+        crate::ecs::script_state::script_state_handler
+            .in_set(crate::ecs::PreUpdateSet::Dispatch)
+            .run_if(on_message::<Event>),
+    );
     app.add_systems(
         PreUpdate,
         (
@@ -87,32 +183,152 @@ pub fn register_commands(app: &mut bevy::app::App) {
             balance_strip,
             manage_window,
             stack_windows_handler,
-            command_move_focus,
             command_focus_unmanaged,
             command_focus_managed,
             command_raise_floating,
             command_toggle_floating_layer,
             command_swap_focus,
             snap_window,
-        ),
+        )
+            .in_set(crate::ecs::PreUpdateSet::Dispatch)
+            .after(OverviewInput)
+            .run_if(on_message::<Event>),
     );
-    // A separate registration because the tuple above is already at Bevy's
+    app.add_systems(
+        PreUpdate,
+        command_move_focus
+            .in_set(crate::ecs::PreUpdateSet::Dispatch)
+            .after(OverviewInput)
+            .run_if(on_message::<Event>.or_eager(on_message::<PageFocusRequest>)),
+    );
+    // A separate registration because the tuple above is near Bevy's
     // 20-system limit.
     //
     // A default dialect so the mock harness has one; the real app overwrites it
     // once it knows whether a Lua script took over the configuration.
     app.init_resource::<SnippetDialect>();
-    app.add_systems(PreUpdate, (copy_window_rule, toggle_tabbed_display_handler));
+    app.add_systems(
+        PreUpdate,
+        (
+            copy_window_rule,
+            toggle_tabbed_display_handler,
+            consume_windows_handler,
+            expel_windows_handler,
+        )
+            .in_set(crate::ecs::PreUpdateSet::Dispatch)
+            .after(OverviewInput)
+            .run_if(on_message::<Event>),
+    );
+    app.add_systems(
+        PreUpdate,
+        cancel_resize_intent
+            .after(crate::ecs::PreUpdateSet::Dispatch)
+            .run_if(on_message::<Event>.or_eager(on_message::<InputEvent>)),
+    );
+    app.add_observer(cancel_resize_intent_on_focus);
+}
+
+type ResizeIntents<'w, 's> = Query<'w, 's, Entity, Or<(With<ResizeAnchor>, With<AwaitResize>)>>;
+
+fn cancel_resize_intent(
+    mut messages: MessageReader<Event>,
+    mut inputs: MessageReader<InputEvent>,
+    intents: ResizeIntents,
+    focused: Query<&Window, With<FocusedMarker>>,
+    config: Res<Config>,
+    mut commands: Commands,
+) {
+    if intents.is_empty() {
+        messages.clear();
+        inputs.clear();
+        return;
+    }
+    let focused_id = focused.single().ok().map(|window| window.id());
+    let mut interrupted = false;
+    let layout_ops_interrupt = |ops: &[crate::types::windowset::LayoutOp]| {
+        ops.iter().any(|op| {
+            !matches!(
+                op,
+                crate::types::windowset::LayoutOp::SetWidth { window, .. }
+                    if Some(*window) == focused_id
+            )
+        })
+    };
+    for event in messages.read() {
+        interrupted |= match &event {
+            Event::Command { command } => match command {
+                Command::Window(
+                    Operation::Resize(_)
+                    | Operation::ResizeStep(_)
+                    | Operation::SetWidth(_)
+                    | Operation::ResizeVertical(_)
+                    | Operation::ResizeVerticalStep(_)
+                    | Operation::FullWidth,
+                )
+                | Command::PrintState
+                | Command::Lua(_) => false,
+                Command::Layout(ops) => layout_ops_interrupt(ops),
+                _ => true,
+            },
+            Event::Apply { ops, .. } => layout_ops_interrupt(ops),
+            _ => false,
+        };
+    }
+    let mouse_resize = config.mouse_resize_modifier();
+    for InputEvent(event) in inputs.read() {
+        interrupted |= match &event {
+            Event::Swipe { .. }
+            | Event::Scroll { .. }
+            | Event::VerticalSwipe { .. }
+            | Event::VerticalScrollTick { .. }
+            | Event::MouseDragged { .. } => true,
+            Event::MouseMoved { modifiers, .. } => {
+                mouse_resize.is_some_and(|modifier| modifier.matches(*modifiers))
+            }
+            _ => false,
+        };
+    }
+    if interrupted {
+        for entity in intents {
+            if let Ok(mut entity_commands) = commands.get_entity(entity) {
+                entity_commands.try_remove::<(ResizeAnchor, AwaitResize)>();
+            }
+        }
+    }
+}
+
+fn cancel_resize_intent_on_focus(
+    _trigger: On<Add<FocusedMarker>>,
+    intents: ResizeIntents,
+    mut commands: Commands,
+) {
+    for entity in intents {
+        if let Ok(mut entity_commands) = commands.get_entity(entity) {
+            entity_commands.try_remove::<(ResizeAnchor, AwaitResize)>();
+        }
+    }
+}
+
+/// Where the handlers of window commands (`window …`) read them from.
+///
+/// While the overview owns keyboard input, it handles directional navigation
+/// and window commands leave the underlying layout alone.
+#[derive(SystemParam)]
+pub struct WindowCommands<'w, 's> {
+    messages: MessageReader<'w, 's, Event>,
+    overview: OverviewKeyboard<'w>,
 }
 
 pub fn filter_window_operations<'a, F: Fn(&Operation) -> bool>(
-    messages: &'a mut MessageReader<Event>,
+    commands: &'a mut WindowCommands,
     filter: F,
 ) -> impl Iterator<Item = &'a Operation> {
-    messages.read().filter_map(move |event| {
+    let held = commands.overview.owns_input();
+    commands.messages.read().filter_map(move |event| {
         if let Event::Command {
             command: Command::Window(op),
-        } = event
+        } = &event
+            && !held
             && filter(op)
         {
             Some(op)
@@ -145,11 +361,9 @@ pub(crate) fn get_window_in_direction(
         Direction::West => strip.left_neighbour(entity),
         Direction::East => strip.right_neighbour(entity),
 
-        Direction::First => strip.first().ok().and_then(|column| column.top()),
-
-        Direction::Last => strip.last().ok().and_then(|column| column.top()),
-
-        Direction::Nth(index) => strip.get(*index).ok().and_then(|column| column.top()),
+        Direction::First => strip.first(),
+        Direction::Last => strip.last(),
+        Direction::Nth(index) => strip.column_at(*index),
 
         Direction::North => match strip.get(index).ok()? {
             Column::Single(_) | Column::Tabs(_) | Column::Fullscren(_) => None,
@@ -202,29 +416,34 @@ fn pick_nearest_in_direction(
         .map(|(entity, _)| entity)
 }
 
-fn visible_floating_entities(
+/// Floating windows of `workspace_id` that are on `display_bounds`.
+pub(crate) fn visible_floating_entities(
     windows: &Windows,
     window_manager: &WindowManager,
     workspace_id: WorkspaceId,
     display_bounds: IRect,
 ) -> Vec<Entity> {
+    let candidates: Vec<(crate::platform::WinID, Entity)> = windows
+        .floating_iter()
+        .filter_map(|(window, entity)| {
+            let frame = windows.frame(entity)?;
+            (!display_bounds.intersect(frame).is_empty()).then_some((window.id(), entity))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
     let workspace_window_ids: std::collections::HashSet<_> = window_manager
         .windows_in_workspace(workspace_id)
         .ok()
         .map(|ids| ids.into_iter().collect())
         .unwrap_or_default();
 
-    windows
-        .iter()
-        .filter_map(|(_, entity)| {
-            let (window, _, Some(Unmanaged::Floating)) = windows.get_managed(entity)? else {
-                return None;
-            };
-            if !workspace_window_ids.contains(&window.id()) {
-                return None;
-            }
-            let frame = windows.frame(entity)?;
-            (!display_bounds.intersect(frame).is_empty()).then_some(entity)
+    candidates
+        .into_iter()
+        .filter_map(|(window_id, entity)| {
+            workspace_window_ids.contains(&window_id).then_some(entity)
         })
         .collect()
 }
@@ -260,16 +479,20 @@ fn nearest_float_in_direction(
 /// # Returns
 ///
 /// `Some(Entity)` with the entity of the newly focused window, otherwise `None`.
-fn focus_with_verification(
+pub(crate) fn focus_with_verification(
     entity: Entity,
     focused_entity: Option<Entity>,
+    paging: Option<&mut PageGestureState>,
     commands: &mut Commands,
 ) {
     if focused_entity != Some(entity)
         && let Ok(mut entity_commands) = commands.get_entity(entity)
     {
+        if let Some(paging) = paging {
+            paging.await_focus(entity);
+        }
         entity_commands.try_insert((
-            crate::ecs::VerifyFocus,
+            crate::ecs::VerifyFocus::default(),
             Timeout::for_component::<crate::ecs::VerifyFocus>(
                 crate::ecs::focus::VERIFY_FOCUS_TIMEOUT,
             ),
@@ -278,43 +501,98 @@ fn focus_with_verification(
     commands.focus_entity(entity, true);
 }
 
+fn active_focus_candidate(
+    direction: &Direction,
+    focused_entity: Entity,
+    active_strip: &LayoutStrip,
+    workspaces: &Query<(&LayoutStrip, Entity, Option<&NativeFullscreenMarker>)>,
+    history: Option<&FocusHistory>,
+) -> Option<Entity> {
+    let column_index = match direction {
+        Direction::First => Some(0),
+        Direction::Last => Some(active_strip.len().checked_sub(1)?),
+        Direction::Nth(index) => Some(*index),
+        Direction::East | Direction::West | Direction::North | Direction::South => None,
+    };
+    if let Some(index) = column_index {
+        let landing = active_strip.column_at(index)?;
+        if let Some(history) = history
+            && !active_strip.is_tabbed_display(landing)
+            && let Some(column @ Column::Stack(_)) = active_strip.columns().nth(index)
+        {
+            return history.last_focused_in(column);
+        }
+        return Some(landing);
+    }
+
+    // Enter the active strip from the appropriate side when focus is outside it.
+    if !active_strip.contains(focused_entity) {
+        return match direction {
+            Direction::East => active_strip.first(),
+            Direction::West => active_strip.last(),
+            _ => None,
+        };
+    }
+
+    get_window_in_direction(direction, focused_entity, active_strip).or_else(|| {
+        // At the right edge going East, enter the fullscreen workspaces.
+        (matches!(direction, Direction::East)
+            && active_strip.right_neighbour(focused_entity).is_none())
+        .then(|| {
+            workspaces
+                .iter()
+                .find(|(strip, _, fullscreen)| {
+                    fullscreen.is_some() && strip.id() != active_strip.id()
+                })
+                .and_then(|(strip, _, _)| strip.first())
+        })
+        .flatten()
+    })
+}
+
 fn command_move_focus(
-    mut messages: MessageReader<Event>,
+    mut messages: WindowCommands,
     windows: Windows,
     workspaces: Query<(&LayoutStrip, Entity, Option<&NativeFullscreenMarker>)>,
     active_display: ActiveDisplay,
     window_manager: Res<WindowManager>,
+    mut paging: PagingFocusParams,
     mut commands: Commands,
 ) {
-    let Some(Operation::Focus(direction)) =
-        filter_window_operations(&mut messages, |op| matches!(op, Operation::Focus(_))).next()
+    let overview_owns_input = messages.overview.owns_input();
+    let Some((direction, is_page)) =
+        filter_window_operations(&mut messages, |op| matches!(op, Operation::Focus(_)))
+            .find_map(|op| match op {
+                Operation::Focus(direction) => Some((direction.clone(), false)),
+                _ => None,
+            })
+            .or_else(|| {
+                paging
+                    .read_focus_request(overview_owns_input)
+                    .map(|direction| (direction, true))
+            })
     else {
         return;
     };
+    let direction = &direction;
+    if is_page {
+        paging.page_state.in_flight = None;
+    }
 
     let active_strip = active_display.active_strip();
 
     // On a fullscreen space, swap to the last column in the workspace.
-    if let Some(NativeFullscreenMarker {
-        layout_strip,
-        workspace_id,
-        index: _,
-    }) = active_display.fullscreen()
+    if let Some(fullscreen) = active_display.fullscreen()
         && matches!(direction, Direction::West)
     {
-        let mut strip = workspaces
-            .into_iter()
-            .find_map(|(strip, entity, _)| (entity == *layout_strip).then_some(strip));
-        if strip.is_none() {
-            strip = workspaces
-                .into_iter()
-                .find_map(|(strip, _, _)| (strip.id() == *workspace_id).then_some(strip));
-        }
-
-        if let Some(entity) = strip.and_then(|strip| strip.last().ok().and_then(|col| col.top())) {
-            debug!("fullscreen: swap raising {entity}");
-            focus_with_verification(entity, windows.focused().map(|(_, e)| e), &mut commands);
-        }
+        focus_from_fullscreen(
+            fullscreen,
+            &workspaces,
+            &windows,
+            is_page,
+            &mut paging.page_state,
+            &mut commands,
+        );
         return;
     }
 
@@ -333,48 +611,42 @@ fn command_move_focus(
             active_strip.id(),
             active_display.bounds(),
         ) {
-            focus_with_verification(entity, Some(focused_entity), &mut commands);
+            focus_with_verification(
+                entity,
+                Some(focused_entity),
+                is_page.then_some(&mut *paging.page_state),
+                &mut commands,
+            );
         }
         return;
     }
 
-    // If focus is on a window that no longer lives in the active strip
-    // (e.g. it just became floating, was minimised on another row, or
-    // the OS handed focus to a window we don't track on this strip),
-    // `get_window_in_direction` would return None and the user would
-    // be unable to leave that window. Enter the active strip from the
-    // appropriate side so subsequent presses behave normally.
-    let candidate = if active_strip.contains(focused_entity) {
-        get_window_in_direction(direction, focused_entity, active_strip).or_else(|| {
-            // At the right edge going East, enter the fullscreen workspaces.
-            (matches!(direction, Direction::East)
-                && active_strip.right_neighbour(focused_entity).is_none())
-            .then(|| {
-                workspaces
-                    .iter()
-                    .find(|(strip, _, fullscreen)| {
-                        fullscreen.is_some() && strip.id() != active_strip.id()
-                    })
-                    .and_then(|(strip, _, _)| strip.get(0).ok().and_then(|col| col.top()))
-            })
-            .flatten()
-        })
-    } else {
-        match direction {
-            Direction::East | Direction::First => {
-                active_strip.first().ok().and_then(|col| col.top())
-            }
-            Direction::West | Direction::Last => active_strip.last().ok().and_then(|col| col.top()),
-            Direction::Nth(index) => active_strip
-                .get(*index)
-                .ok()
-                .and_then(|column| column.top()),
-            Direction::North | Direction::South => None,
-        }
-    };
+    if is_page
+        && reveal_clipped_page(
+            direction,
+            focused_entity,
+            &windows,
+            &active_display,
+            &mut paging,
+            &mut commands,
+        )
+    {
+        return;
+    }
 
-    if let Some(entity) = candidate {
-        focus_with_verification(entity, Some(focused_entity), &mut commands);
+    if let Some(entity) = active_focus_candidate(
+        direction,
+        focused_entity,
+        active_strip,
+        &workspaces,
+        paging.focus_history.as_deref(),
+    ) {
+        focus_with_verification(
+            entity,
+            Some(focused_entity),
+            is_page.then_some(&mut *paging.page_state),
+            &mut commands,
+        );
         // Explicitly reshuffle so the target window is brought into view.
         // This avoids a race where focus-follows-mouse leaves skip_reshuffle
         // set, causing the WindowFocused handler to skip the reshuffle.
@@ -382,25 +654,87 @@ fn command_move_focus(
         return;
     }
 
-    // Check if the movement can switch to another display.
-    let Some(other_display) = active_display.other().next() else {
+    let Some(target) =
+        display_in_direction(active_display.bounds(), active_display.other(), direction)
+    else {
         return;
     };
-    let change_display = match direction {
-        Direction::North => active_display.bounds().min.y > other_display.bounds().min.y,
-        Direction::South => active_display.bounds().min.y < other_display.bounds().min.y,
-        _ => false,
-    };
-    debug!("moving focus to another display: {change_display}");
-    if change_display {
-        commands.trigger(SendMessageTrigger(Event::Command {
-            command: Command::Mouse(MouseMove::ToNextDisplay),
-        }));
+    debug!("moving focus to display {target}");
+    commands.trigger(SendMessageTrigger(Event::Command {
+        command: Command::Mouse(MouseMove::ToDisplay(target)),
+    }));
+}
+
+fn display_in_direction<'a>(
+    bounds: IRect,
+    others: impl Iterator<Item = &'a Display>,
+    direction: &Direction,
+) -> Option<u32> {
+    if !matches!(direction, Direction::North | Direction::South) {
+        return None;
+    }
+    others
+        .filter(|display| match direction {
+            Direction::North => display.bounds().min.y < bounds.min.y,
+            Direction::South => display.bounds().min.y > bounds.min.y,
+            _ => false,
+        })
+        .min_by_key(|display| (display.bounds().min.y - bounds.min.y).abs())
+        .map(Display::id)
+}
+
+fn focus_from_fullscreen(
+    fullscreen: &NativeFullscreenMarker,
+    workspaces: &Query<(&LayoutStrip, Entity, Option<&NativeFullscreenMarker>)>,
+    windows: &Windows,
+    is_page: bool,
+    page_state: &mut PageGestureState,
+    commands: &mut Commands,
+) {
+    let mut strip = workspaces
+        .iter()
+        .find_map(|(strip, entity, _)| (entity == fullscreen.layout_strip).then_some(strip));
+    if strip.is_none() {
+        strip = workspaces
+            .iter()
+            .find_map(|(strip, _, _)| (strip.id() == fullscreen.workspace_id).then_some(strip));
+    }
+
+    if let Some(entity) = strip.and_then(LayoutStrip::last) {
+        debug!("fullscreen: swap raising {entity}");
+        focus_with_verification(
+            entity,
+            windows.focused().map(|(_, e)| e),
+            is_page.then_some(page_state),
+            commands,
+        );
     }
 }
 
+fn select_floating_target(
+    focus_history: &FocusHistory,
+    workspace_id: WorkspaceId,
+    visible_floats: &[Entity],
+) -> Option<Entity> {
+    focus_history
+        .last_floating(workspace_id)
+        .filter(|entity| visible_floats.contains(entity))
+        .or_else(|| visible_floats.first().copied())
+}
+
+fn select_managed_target(
+    focus_history: &FocusHistory,
+    workspace_id: WorkspaceId,
+    active_strip: &LayoutStrip,
+) -> Option<Entity> {
+    focus_history
+        .last_managed(workspace_id)
+        .filter(|entity| active_strip.contains(*entity))
+        .or_else(|| active_strip.first())
+}
+
 fn command_focus_unmanaged(
-    mut messages: MessageReader<Event>,
+    mut messages: WindowCommands,
     windows: Windows,
     active_display: ActiveDisplay,
     window_manager: Res<WindowManager>,
@@ -418,20 +752,14 @@ fn command_focus_unmanaged(
     let workspace_id = active_display.active_strip().id();
     let visible_floats =
         visible_floating_entities(&windows, &window_manager, workspace_id, display_bounds);
-    let is_visible_float = |entity: Entity| -> bool { visible_floats.contains(&entity) };
 
-    let target = focus_history
-        .last_floating(workspace_id)
-        .filter(|entity| is_visible_float(*entity))
-        .or_else(|| visible_floats.into_iter().next());
-
-    if let Some(entity) = target {
+    if let Some(entity) = select_floating_target(&focus_history, workspace_id, &visible_floats) {
         commands.focus_entity(entity, true);
     }
 }
 
 fn command_focus_managed(
-    mut messages: MessageReader<Event>,
+    mut messages: WindowCommands,
     active_display: ActiveDisplay,
     focus_history: Res<FocusHistory>,
     mut commands: Commands,
@@ -446,19 +774,42 @@ fn command_focus_managed(
     let active_strip = active_display.active_strip();
     let workspace_id = active_strip.id();
 
-    let target = focus_history
-        .last_managed(workspace_id)
-        .filter(|entity| active_strip.contains(*entity))
-        .or_else(|| active_strip.all_columns().into_iter().next());
-
-    if let Some(entity) = target {
+    if let Some(entity) = select_managed_target(&focus_history, workspace_id, active_strip) {
         commands.focus_entity(entity, true);
         commands.reshuffle_around(entity);
     }
 }
 
+/// Focuses `target` synchronously on the main thread before enqueueing ordered
+/// `RaiseWindow` calls for the floating tier. Making `target`'s app frontmost
+/// first demotes the previously focused app so `kAXRaiseAction` on sibling
+/// floats can lift them above it, and raising `target` last keeps it on top.
+fn raise_floating_tier(
+    target: Option<Entity>,
+    visible_floats: impl IntoIterator<Item = Entity>,
+    commands: &mut Commands,
+) {
+    let Some(target) = target else {
+        return;
+    };
+    commands.focus_entity(target, false);
+    for entity in visible_floats
+        .into_iter()
+        .filter(|&entity| entity != target)
+    {
+        commands.trigger(RaiseWindow {
+            entity,
+            with_strip: false,
+        });
+    }
+    commands.trigger(RaiseWindow {
+        entity: target,
+        with_strip: false,
+    });
+}
+
 fn command_raise_floating(
-    mut messages: MessageReader<Event>,
+    mut messages: WindowCommands,
     windows: Windows,
     active_display: ActiveDisplay,
     window_manager: Res<WindowManager>,
@@ -473,28 +824,20 @@ fn command_raise_floating(
     }
 
     let display_bounds = active_display.bounds();
-    let workspace_id = active_display.active_strip().id();
-    let visible_floats =
-        visible_floating_entities(&windows, &window_manager, workspace_id, display_bounds);
-    let is_visible_float = |entity: Entity| -> bool { visible_floats.contains(&entity) };
+    let active_strip = active_display.active_strip();
+    let workspace_id = active_strip.id();
+    let visible_floats: Vec<Entity> =
+        visible_floating_entities(&windows, &window_manager, workspace_id, display_bounds)
+            .into_iter()
+            .filter(|&entity| !active_strip.contains(entity))
+            .collect();
 
-    let target = focus_history
-        .last_floating(workspace_id)
-        .filter(|entity| is_visible_float(*entity))
-        .or_else(|| visible_floats.first().copied());
+    let target = select_floating_target(&focus_history, workspace_id, &visible_floats);
 
-    for (_, entity) in windows.iter() {
-        if is_visible_float(entity) && Some(entity) != target {
-            commands.trigger(RaiseWindow {
-                entity,
-                with_strip: false,
-            });
-        }
+    if target.is_some() {
+        commands.trigger(PromoteFloatingLayer(Some(workspace_id)));
     }
-
-    if let Some(entity) = target {
-        commands.focus_entity(entity, true);
-    }
+    raise_floating_tier(target, visible_floats, &mut commands);
 }
 
 /// Focus-and-raise are deliberately coupled here: macOS AX raise can't lift a
@@ -502,10 +845,9 @@ fn command_raise_floating(
 /// made frontmost. Other windows in the new top tier are raised within their
 /// own apps' stacks as a best-effort.
 fn command_toggle_floating_layer(
-    mut messages: MessageReader<Event>,
+    mut messages: WindowCommands,
     active_display: ActiveDisplay,
-    mut floating_layers: Query<&mut FloatingLayer>,
-    focus_history: Res<FocusHistory>,
+    mut focus_history: ResMut<FocusHistory>,
     window_manager: Res<WindowManager>,
     windows: Windows,
     mut commands: Commands,
@@ -523,51 +865,30 @@ fn command_toggle_floating_layer(
     let active_strip = active_display.active_strip();
     let workspace_id = active_strip.id();
 
-    let floating_front = floating_layers
-        .iter_mut()
-        .find_map(|mut layer| {
-            if layer.workspace_id == workspace_id {
-                layer.flip();
-                Some(layer.front)
-            } else {
-                None
-            }
-        })
-        .unwrap_or_else(|| {
-            let layer = FloatingLayer::new(workspace_id);
-            commands.spawn((layer, ChildOf(active_display.entity())));
-            false
-        });
+    let visible_floats: Vec<Entity> =
+        visible_floating_entities(&windows, &window_manager, workspace_id, display_bounds)
+            .into_iter()
+            .filter(|&entity| !active_strip.contains(entity))
+            .collect();
+    let floating_target = select_floating_target(&focus_history, workspace_id, &visible_floats);
+    let managed_target = select_managed_target(&focus_history, workspace_id, active_strip);
 
-    let visible_floats =
-        visible_floating_entities(&windows, &window_manager, workspace_id, display_bounds);
-    let visible_float = |entity: Entity| -> bool {
-        visible_floats.contains(&entity) && !active_strip.contains(entity)
+    // When both tiers exist on this workspace, switch directly to the opposite
+    // tier of the currently focused window (one press in either direction, even
+    // after manual focus via click, Cmd-Tab, or FFM). Fall back to flipping
+    // the remembered layer state when one tier is empty or focus lives elsewhere.
+    let desired_front = match windows.focused().map(|(_, entity)| entity) {
+        Some(entity) if visible_floats.contains(&entity) && managed_target.is_some() => Some(false),
+        Some(entity) if active_strip.contains(entity) && floating_target.is_some() => Some(true),
+        _ => None,
     };
 
-    let target = if floating_front {
-        focus_history
-            .last_floating(workspace_id)
-            .filter(|entity| visible_float(*entity))
-            .or_else(|| visible_floats.iter().copied().find(|e| visible_float(*e)))
-    } else {
-        focus_history
-            .last_managed(workspace_id)
-            .filter(|entity| active_strip.contains(*entity))
-            .or_else(|| active_strip.all_columns().into_iter().next())
-    };
+    let floating_front = focus_history.toggle_floating_front(workspace_id, desired_front);
 
     if floating_front {
-        windows
-            .iter()
-            .filter_map(|(_, e)| visible_float(e).then_some(e))
-            .for_each(|entity| {
-                commands.trigger(RaiseWindow {
-                    entity,
-                    with_strip: false,
-                });
-            });
-    } else if let Some(entity) = target {
+        raise_floating_tier(floating_target, visible_floats, &mut commands);
+    } else if let Some(entity) = managed_target {
+        commands.focus_entity(entity, false);
         commands.trigger(RaiseWindow {
             entity,
             with_strip: true,
@@ -592,7 +913,7 @@ fn command_toggle_floating_layer(
 /// `Some(Entity)` with the entity that was swapped with, otherwise `None`.
 #[instrument(level = Level::DEBUG, skip_all)]
 fn command_swap_focus(
-    mut messages: MessageReader<Event>,
+    mut messages: WindowCommands,
     windows: Windows,
     mut active_display: ActiveDisplayMut,
     mut commands: Commands,
@@ -603,46 +924,91 @@ fn command_swap_focus(
         return;
     };
 
-    let active_strip = active_display.active_strip();
-    let mut handler = || {
+    enum SwapPlan {
+        Stack {
+            index: usize,
+            pos_a: usize,
+            pos_b: usize,
+        },
+        Columns {
+            index: usize,
+            new_index: usize,
+        },
+    }
+
+    let strip_ref = active_display.strip();
+    let plan = (|| {
         let (_, current) = windows.focused()?;
-        let index = active_strip.index_of(current).ok()?;
-        let other_window = get_window_in_direction(direction, current, active_strip)?;
-        let new_index = active_strip.index_of(other_window).ok()?;
+        let index = strip_ref.index_of(current).ok()?;
+        // Reordering tabs North/South is invisible (only the active tab is
+        // shown), so fall through to the cross-display fallback instead.
+        if matches!(direction, Direction::North | Direction::South)
+            && strip_ref.is_tabbed_display(current)
+        {
+            return None;
+        }
+        let other_window = get_window_in_direction(direction, current, strip_ref)?;
+        let new_index = strip_ref.index_of(other_window).ok()?;
         debug!(
             "swap {direction:?}: current={current} idx={index}, other={other_window} idx={new_index}, strip_len={}",
-            active_strip.len()
+            strip_ref.len()
         );
-
-        if index == new_index
-            && let Some(Column::Stack(stack)) = active_strip.get_column_mut(index)
-        {
+        if index == new_index {
+            let Column::Stack(stack) = strip_ref.get(index).ok()? else {
+                return None;
+            };
             let pos_a = stack.iter().position(|i| i.contains(current))?;
             let pos_b = stack.iter().position(|i| i.contains(other_window))?;
-            stack.swap(pos_a, pos_b);
-        } else if index < new_index {
-            (index..new_index).for_each(|idx| active_strip.swap(idx, idx + 1));
+            Some((
+                current,
+                SwapPlan::Stack {
+                    index,
+                    pos_a,
+                    pos_b,
+                },
+            ))
         } else {
-            (new_index..index)
-                .rev()
-                .for_each(|idx| active_strip.swap(idx, idx + 1));
+            Some((current, SwapPlan::Columns { index, new_index }))
         }
-        Some(current)
-    };
+    })();
+
+    let swapped = plan.map(|(current, plan)| {
+        let active_strip = active_display.active_strip();
+        match plan {
+            SwapPlan::Stack {
+                index,
+                pos_a,
+                pos_b,
+            } => {
+                if let Some(Column::Stack(stack)) = active_strip.get_column_mut(index) {
+                    stack.swap(pos_a, pos_b);
+                }
+            }
+            SwapPlan::Columns { index, new_index } => {
+                if index < new_index {
+                    (index..new_index).for_each(|idx| active_strip.swap(idx, idx + 1));
+                } else {
+                    (new_index..index)
+                        .rev()
+                        .for_each(|idx| active_strip.swap(idx, idx + 1));
+                }
+            }
+        }
+        current
+    });
 
     // Keep the focused window on-screen, but don't anchor it: if its new
     // layout slot is already visible with the strip where it is, the strip
     // stays put and per-window animation slides the window into the slot.
     // Only when the slot would fall off the edge does the strip scroll —
     // and only by the shortfall.
-    let swapped = handler();
     if let Some(window) = swapped {
         commands.ensure_visible(window);
     } else {
         debug!(
             "swap {direction:?}: handler returned None (focused={:?}, strip_len={})",
             windows.focused().map(|(_, e)| e),
-            active_strip.len()
+            active_display.strip().len()
         );
     }
 
@@ -652,22 +1018,14 @@ fn command_swap_focus(
     // neighbour left in that direction - which sent every successful vertical
     // swap straight on to the other display.
     if swapped.is_none() {
-        // Check if the movement can swap to another display.
         let bounds = active_display.bounds();
-        let Some(other_display) = active_display.other().next() else {
+        let Some(target) = display_in_direction(bounds, active_display.other(), direction) else {
             return;
         };
-        let change_display = match direction {
-            Direction::North => bounds.min.y > other_display.bounds().min.y,
-            Direction::South => bounds.min.y < other_display.bounds().min.y,
-            _ => false,
-        };
-        debug!("swapping window to another display: {change_display}");
-        if change_display {
-            commands.trigger(SendMessageTrigger(Event::Command {
-                command: Command::Window(Operation::ToNextDisplay(MoveFocus::Follow)),
-            }));
-        }
+        debug!("swapping window to display {target}");
+        commands.trigger(SendMessageTrigger(Event::Command {
+            command: Command::Window(Operation::ToDisplay(target, MoveFocus::Follow)),
+        }));
     }
 }
 
@@ -690,10 +1048,12 @@ fn mark_manual_offset(
 
 /// Centers the focused window on the active display.
 fn command_center_window(
-    mut messages: MessageReader<Event>,
+    mut messages: WindowCommands,
     windows: Windows,
     active_display: ActiveDisplay,
+    strips: StripPositions,
     window_manager: Res<WindowManager>,
+    config: Res<Config>,
     mut commands: Commands,
 ) {
     if filter_window_operations(&mut messages, |op| matches!(op, Operation::Center))
@@ -717,8 +1077,14 @@ fn command_center_window(
             // record the placement as deliberate so a later reshuffle — a
             // repeated focus event, a return from another display — does not
             // re-derive the offset and undo the centering.
-            let strip_position = origin - layout_position.0;
             let strip_entity = active_display.active_strip_entity();
+            let mut strip_position = origin - layout_position.0;
+            // Centering is horizontal only. Keep the strip's target y so centering
+            // mid-way through a workspace switch does not strand the strip partway
+            // up from its parked corner.
+            if let Some(target_y) = strip_target_y(strip_entity, &strips) {
+                strip_position.y = target_y;
+            }
             commands.reposition_entity(strip_entity, strip_position);
             mark_manual_offset(
                 strip_entity,
@@ -730,11 +1096,53 @@ fn command_center_window(
             commands.reposition_entity(entity, origin);
         }
 
-        window_manager.warp_mouse(active_display.bounds().center());
+        // Centering moves the window, not the pointer, unless the pointer is
+        // asked to follow focus. Warping regardless also re-associates the
+        // pointer, which undoes a hold another app has on it mid-gesture.
+        if config.mouse_follows_focus() {
+            window_manager.warp_mouse(active_display.bounds().center());
+        }
     }
 }
 
-/// Resizes the focused window based on preset column widths.
+/// Selects the next preset ratio in `direction` from ascending `presets`, using
+/// a `0.05` dead-band so floating-point noise never re-picks the current preset.
+fn next_preset_ratio(
+    presets: &[f64],
+    current_ratio: f64,
+    direction: ResizeDirection,
+    cycle: bool,
+) -> f64 {
+    let fallback = *presets.first().unwrap_or(&0.5);
+    match direction {
+        ResizeDirection::Grow => presets
+            .iter()
+            .copied()
+            .find(|&r| r > current_ratio + 0.05)
+            .unwrap_or_else(|| {
+                if cycle {
+                    fallback
+                } else {
+                    *presets.last().unwrap_or(&fallback)
+                }
+            }),
+        ResizeDirection::Shrink => presets
+            .iter()
+            .rev()
+            .copied()
+            .find(|&r| r < current_ratio - 0.05)
+            .unwrap_or_else(|| {
+                if cycle {
+                    *presets.last().unwrap_or(&fallback)
+                } else {
+                    fallback
+                }
+            }),
+    }
+}
+
+/// Resizes the focused window to the next or previous preset column width, or
+/// by one `window_resize_step` of the viewport width.
 ///
 /// # Arguments
 ///
@@ -744,14 +1152,18 @@ fn command_center_window(
 /// * `commands` - Bevy commands to trigger events.
 /// * `config` - The `Config` resource.
 fn resize_window(
-    mut messages: MessageReader<Event>,
+    mut messages: WindowCommands,
     windows: Windows,
     active_display: ActiveDisplay,
     config: Res<Config>,
     mut commands: Commands,
+    mut layout_ops_processed: MessageWriter<crate::ecs::layout_ops::LayoutOpsProcessed>,
 ) {
     let Some(operation) = filter_window_operations(&mut messages, |op| {
-        matches!(op, Operation::Resize(_) | Operation::SetWidth(_))
+        matches!(
+            op,
+            Operation::Resize(_) | Operation::ResizeStep(_) | Operation::SetWidth(_)
+        )
     })
     .next() else {
         return;
@@ -770,47 +1182,26 @@ fn resize_window(
     }
 
     let viewport = active_display.actual_bounds(&config);
-    let current_ratio = f64::from(frame.width()) / f64::from(viewport.width());
+    // Pending resizes count: a press during the animation must advance from the
+    // width already requested, not a mid-animation width.
+    let pending_width = windows.moving_frame(entity).unwrap_or(frame).width();
+    let current_ratio = f64::from(pending_width) / f64::from(viewport.width());
     let widths = config.preset_column_widths();
-    let fallback = *widths.first().unwrap_or(&0.5);
     let cycle = config.window_resize_cycle();
     let next_ratio = match operation {
         Operation::SetWidth(ratio) if ratio.is_finite() && *ratio > 0.0 => *ratio,
-        Operation::Resize(ResizeDirection::Grow) => widths
-            .iter()
-            .copied()
-            .find(|&r| r > current_ratio + 0.05)
-            .unwrap_or_else(|| {
-                if cycle {
-                    fallback
-                } else {
-                    *widths.last().unwrap_or(&fallback)
-                }
-            }),
-        Operation::Resize(ResizeDirection::Shrink) => widths
-            .iter()
-            .rev()
-            .copied()
-            .find(|&r| r < current_ratio - 0.05)
-            .unwrap_or_else(|| {
-                if cycle {
-                    *widths.last().unwrap_or(&fallback)
-                } else {
-                    fallback
-                }
-            }),
+        Operation::Resize(direction) => {
+            next_preset_ratio(&widths, current_ratio, *direction, cycle)
+        }
+        Operation::ResizeStep(direction) => {
+            let step = config.window_resize_step();
+            step_ratio(current_ratio, *direction, step, step)
+        }
         _ => return,
     };
 
     let new_width = round_px(next_ratio * f64::from(viewport.width()));
     let size = Size::new(new_width, frame.height());
-
-    let origin = clamp_origin_to_viewport(
-        IRect::from_center_size(frame.center(), size).min,
-        size,
-        viewport,
-    );
-    commands.reposition_entity(entity, origin);
 
     // Resize all windows in the column so stacked siblings share the new width.
     let strip = active_display.active_strip();
@@ -830,28 +1221,45 @@ fn resize_window(
 
     commands.resize_entity(entity, size);
     commands.reshuffle_around(entity);
+    if matches!(operation, Operation::SetWidth(_)) {
+        layout_ops_processed.write(crate::ecs::layout_ops::LayoutOpsProcessed);
+    }
 }
 
-/// Cycles the focused window's height through `preset_stack_heights`, letting
-/// the neighbour below (or above, when the window is last) absorb the
-/// difference.
+/// One step from `ratio` in `direction`, kept between `min_ratio` and the full
+/// viewport. A ratio already outside that range never moves further out of it.
+fn step_ratio(ratio: f64, direction: ResizeDirection, step: f64, min_ratio: f64) -> f64 {
+    match direction {
+        ResizeDirection::Grow => (ratio + step).min(ratio.max(1.0)),
+        ResizeDirection::Shrink => (ratio - step).max(ratio.min(min_ratio)),
+    }
+}
+
+/// Cycles the focused window's height through `preset_stack_heights`, or
+/// changes it by one `window_resize_step` of the viewport height, letting the
+/// neighbour below (or above, when the window is last) absorb the difference.
 ///
 /// Only stacks are eligible: `binpack_heights` stretches a column's lone member
 /// to the full strip height, so a height written anywhere else is overwritten on
 /// the next layout pass.
 fn resize_window_vertical(
-    mut messages: MessageReader<Event>,
+    mut messages: WindowCommands,
     windows: Windows,
     active_display: ActiveDisplay,
     config: Res<Config>,
     mut commands: Commands,
 ) {
-    let Some(&Operation::ResizeVertical(direction)) =
-        filter_window_operations(&mut messages, |op| {
-            matches!(op, Operation::ResizeVertical(_))
-        })
-        .next()
-    else {
+    let Some((direction, stepped)) = filter_window_operations(&mut messages, |op| {
+        matches!(
+            op,
+            Operation::ResizeVertical(_) | Operation::ResizeVerticalStep(_)
+        )
+    })
+    .find_map(|op| match *op {
+        Operation::ResizeVertical(direction) => Some((direction, false)),
+        Operation::ResizeVerticalStep(direction) => Some((direction, true)),
+        _ => None,
+    }) else {
         return;
     };
 
@@ -860,6 +1268,9 @@ fn resize_window_vertical(
     };
 
     let strip = active_display.active_strip();
+    if strip.is_tabbed_display(entity) {
+        return;
+    }
     let Some(Column::Stack(items)) = strip
         .index_of(entity)
         .ok()
@@ -900,34 +1311,13 @@ fn resize_window_vertical(
     let viewport = active_display.actual_bounds(&config);
     let current_ratio = f64::from(frame.height()) / f64::from(viewport.height());
     let heights = config.preset_stack_heights();
-    let fallback = *heights.first().unwrap_or(&0.5);
     let cycle = config.window_resize_cycle();
-    // The presets are assumed sorted ascending, and the `0.05` dead-band keeps
-    // float noise from re-selecting the preset the window is already at.
-    let next_ratio = match direction {
-        ResizeDirection::Grow => heights
-            .iter()
-            .copied()
-            .find(|&r| r > current_ratio + 0.05)
-            .unwrap_or_else(|| {
-                if cycle {
-                    fallback
-                } else {
-                    *heights.last().unwrap_or(&fallback)
-                }
-            }),
-        ResizeDirection::Shrink => heights
-            .iter()
-            .rev()
-            .copied()
-            .find(|&r| r < current_ratio - 0.05)
-            .unwrap_or_else(|| {
-                if cycle {
-                    *heights.last().unwrap_or(&fallback)
-                } else {
-                    fallback
-                }
-            }),
+    let next_ratio = if stepped {
+        // The vertical floor is `MIN_WINDOW_HEIGHT` enforced below, so use 0.0
+        // here to avoid stranding a large `window_resize_step` above it.
+        step_ratio(current_ratio, direction, config.window_resize_step(), 0.0)
+    } else {
+        next_preset_ratio(&heights, current_ratio, direction, cycle)
     };
     let new_height = round_px(next_ratio * f64::from(viewport.height()))
         .clamp(MIN_WINDOW_HEIGHT, pair - MIN_WINDOW_HEIGHT);
@@ -947,7 +1337,7 @@ fn resize_window_vertical(
 }
 
 fn full_width_window(
-    mut messages: MessageReader<Event>,
+    mut messages: WindowCommands,
     windows: Windows,
     mut active_display: ActiveDisplayMut,
     config: Res<Config>,
@@ -973,21 +1363,19 @@ fn full_width_window(
         let w = round_px(marker.width_ratio * f64::from(viewport.width()));
         let bounds = active_display.actual_bounds(&config).size().with_x(w);
         commands.resize_entity(entity, bounds);
+        commands.reshuffle_around(entity);
     } else {
-        let strip = active_display.active_strip();
-        if strip
-            .index_of(entity)
-            .ok()
-            .and_then(|idx| strip.get(idx).ok())
-            .is_some_and(|col| matches!(col, Column::Stack(_)))
-        {
-            _ = strip.unstack(entity);
+        if active_display.strip().can_unstack(entity) {
+            _ = active_display.active_strip().unstack(entity);
         }
-        let width_ratio = windows.width_ratio(entity).unwrap_or(0.5);
+        // FullWidthMarker restores against the usable viewport, whereas
+        // WidthRatio is maintained against the display's raw bounds.
+        let width_ratio = windows.moving_frame(entity).map_or(0.5, |frame| {
+            f64::from(frame.width()) / f64::from(viewport.width())
+        });
         if let Ok(mut entity_commands) = commands.get_entity(entity) {
             entity_commands.try_insert(FullWidthMarker { width_ratio });
         }
-        commands.reposition_entity(entity, Origin::new(viewport.min.x, viewport.min.y));
         commands.resize_entity(entity, Size::new(viewport.width(), viewport.height()));
         commands.reshuffle_around(entity);
     }
@@ -1002,9 +1390,9 @@ fn full_width_window(
 /// * `windows` - A mutable query for `Window` components, their `Entity`, and whether they have the `Unmanaged` marker.
 /// * `commands` - Bevy commands to modify entities.
 fn manage_window(
-    mut messages: MessageReader<Event>,
+    mut messages: WindowCommands,
     windows: Windows,
-    mut workspaces: Query<(&mut LayoutStrip, Has<ActiveWorkspaceMarker>)>,
+    apps: Query<&Application>,
     mut commands: Commands,
 ) {
     if filter_window_operations(&mut messages, |op| matches!(op, Operation::Manage))
@@ -1020,35 +1408,35 @@ fn manage_window(
     else {
         return;
     };
+    // The focus mark stays on the last managed window while macOS focuses a
+    // window the engine does not manage. Only skip when macOS reports another
+    // window, so an app too busy to answer can still float its window.
+    let focused_elsewhere = windows
+        .parent(entity)
+        .and_then(|parent| apps.get(parent).ok())
+        .is_some_and(|app| {
+            !app.is_frontmost() || app.focused_window_id().is_ok_and(|id| id != window.id())
+        });
+    if focused_elsewhere {
+        debug!(
+            "not toggling window {}: macOS has focused another window",
+            window.id()
+        );
+        return;
+    }
     debug!(
         "window: {} {entity} unmanaged: {}.",
         window.id(),
         unmanaged.is_some()
     );
-    let was_unmanaged = unmanaged.is_some();
     if let Ok(mut entity_commands) = commands.get_entity(entity) {
-        if was_unmanaged {
+        if unmanaged.is_some() {
+            // `window_managed_trigger` (`On<Remove<Unmanaged>>`) handles
+            // reinsertion into the strip and reshuffling.
             entity_commands.try_remove::<Unmanaged>();
         } else {
             entity_commands.try_insert(Unmanaged::Floating);
         }
-    }
-
-    // Going floating -> managed only flips the component. Nothing else in
-    // the pipeline reinserts the window into a strip, so if it had been
-    // stripped of membership (spawn-floating path in window_unmanaged_trigger
-    // strip.removes; orphan rescue in find_orphaned_workspaces despawns the
-    // strip) the toggle is invisible — the window stays where it floated
-    // and the user thinks the keybind is broken. Append to the active
-    // strip and reshuffle so the layout pipeline tiles it.
-    if was_unmanaged
-        && !workspaces.iter().any(|(strip, _)| strip.contains(entity))
-        && let Some(mut strip) = workspaces
-            .iter_mut()
-            .find_map(|(strip, active)| active.then_some(strip))
-    {
-        strip.append(entity);
-        commands.reshuffle_around(entity);
     }
 }
 
@@ -1056,7 +1444,7 @@ fn manage_window(
 /// clipboard, so the user can paste a working starting point instead of
 /// guessing the app's bundle id and transcribing the title into a regex.
 fn copy_window_rule(
-    mut messages: MessageReader<Event>,
+    mut messages: WindowCommands,
     windows: Windows,
     apps: Query<&Application>,
     dialect: Res<SnippetDialect>,
@@ -1071,8 +1459,7 @@ fn copy_window_rule(
 
     let Some((window, app)) = windows
         .focused()
-        .and_then(|(window, _)| windows.find_parent(window.id()))
-        .and_then(|(window, _, app_entity)| Some((window, apps.get(app_entity).ok()?)))
+        .and_then(|(window, entity)| Some((window, apps.get(windows.parent(entity)?).ok()?)))
     else {
         debug!("no focused window to copy a rule for");
         return;
@@ -1101,6 +1488,62 @@ fn copy_window_rule(
     }
 }
 
+/// Schedules a delayed resize for a group of windows that just moved to
+/// `display_entity`, applying `width_ratio` against the destination display's
+/// viewport once the cross-display move has settled. Skips the resize if the
+/// window has already left `display_entity` in the meantime.
+pub(crate) fn schedule_cross_display_resize(
+    moved_window: Entity,
+    moving_entities: Vec<Entity>,
+    display_entity: Entity,
+    width_ratio: Option<f64>,
+    reshuffle: bool,
+    commands: &mut Commands,
+) {
+    let refresh_size = move |windows: Query<&Bounds, With<Window>>,
+                             strips: Query<(&LayoutStrip, &ChildOf)>,
+                             displays: Query<(&Display, Option<&DockPosition>)>,
+                             mut commands: Commands,
+                             config: Res<Config>| {
+        let Some((strip, _)) = strips.iter().find(|(strip, parent)| {
+            parent.parent() == display_entity && strip.contains(moved_window)
+        }) else {
+            return;
+        };
+        let Ok((display, dock)) = displays.get(display_entity) else {
+            return;
+        };
+        let viewport_bounds = display.actual_display_bounds(dock, &config);
+        if viewport_bounds.width() <= 0 || viewport_bounds.height() <= 0 {
+            return;
+        }
+        if let Ok(Bounds(bounds)) = windows.get(moved_window) {
+            debug!("Refreshing size of window {moved_window}");
+            let width = width_ratio
+                .map_or(bounds.x, |ratio| {
+                    round_px(ratio * f64::from(viewport_bounds.width()))
+                })
+                .clamp(1, viewport_bounds.width());
+            let size = Size::new(width, viewport_bounds.height());
+            for &member in &moving_entities {
+                if reshuffle {
+                    commands.resize_entity(member, size);
+                } else if strip.index_of(member).ok() == strip.index_of(moved_window).ok()
+                    && let Ok(Bounds(current)) = windows.get(member)
+                    && current.x != width
+                {
+                    commands.resize_entity(member, Size::new(width, current.y));
+                }
+            }
+            if reshuffle {
+                commands.reshuffle_around(moved_window);
+            }
+        }
+    };
+    let system_id = commands.register_system(refresh_size);
+    Timeout::callback(Duration::from_millis(150), system_id, commands);
+}
+
 /// Moves the focused window to the next available display.
 /// The window will be repositioned to the center of the new display.
 ///
@@ -1111,7 +1554,7 @@ fn copy_window_rule(
 /// * `active_display` - A mutable reference to the `ActiveDisplayMut` resource.
 /// * `commands` - Bevy commands to modify entities and trigger events.
 fn to_next_display(
-    mut messages: MessageReader<Event>,
+    mut messages: WindowCommands,
     windows: Windows,
     mut active_display: ActiveDisplayMut,
     mut other_workspaces: OffscreenStrips,
@@ -1119,12 +1562,14 @@ fn to_next_display(
     config: Res<Config>,
     mut commands: Commands,
 ) {
-    let Some(Operation::ToNextDisplay(move_focus)) =
-        filter_window_operations(&mut messages, |op| {
-            matches!(op, Operation::ToNextDisplay(_))
-        })
-        .next()
-    else {
+    let Some((target, move_focus)) = filter_window_operations(&mut messages, |op| {
+        matches!(op, Operation::ToNextDisplay(_) | Operation::ToDisplay(..))
+    })
+    .find_map(|op| match op {
+        Operation::ToNextDisplay(move_focus) => Some((None, *move_focus)),
+        Operation::ToDisplay(id, move_focus) => Some((Some(*id), *move_focus)),
+        _ => None,
+    }) else {
         return;
     };
 
@@ -1134,7 +1579,10 @@ fn to_next_display(
     else {
         return;
     };
-    if unmanaged.is_some() {
+    if unmanaged.is_some()
+        || active_display.strip().is_fullscreen()
+        || !active_display.strip().contains(entity)
+    {
         return;
     }
 
@@ -1145,130 +1593,164 @@ fn to_next_display(
     // for on both the source and target displays.
     let source_viewport_width = active_display.actual_bounds(&config).width();
 
-    let Some(other) = active_display.other().next() else {
-        debug!("no other display to move window to.");
+    let other = match target {
+        Some(id) => active_display.other().find(|display| display.id() == id),
+        None => active_display.other().next(),
+    };
+    let Some(other) = other else {
+        debug!("no other display to move window to: {target:?}.");
+        return;
+    };
+    let target_display_id = other.id();
+    let other_bounds = other.bounds();
+
+    // Resolve and validate the destination strip before mutating the source
+    // strip so a missing or native-fullscreen destination cannot drop the
+    // window from the layout.
+    let Ok(target_space_id) = window_manager.active_display_space(target_display_id) else {
+        return;
+    };
+    let Some((target_strip_entity, mut target_strip, child)) = other_workspaces
+        .iter_mut()
+        .find(|(_, strip, _)| strip.id() == target_space_id)
+    else {
+        return;
+    };
+    if target_strip.is_fullscreen() {
+        return;
+    }
+
+    // Use the in-flight target size when a resize (such as leaving FullWidth)
+    // is still animating, so the proportional width carried to the destination
+    // display reflects the intended size rather than a transient frame.
+    let Some(size) = windows.moving_frame(entity).map(|frame| frame.size()) else {
         return;
     };
 
     debug!(
-        "moving window (id {}, {entity}) to display {}: {}.",
+        "moving window (id {}, {entity}) to display {target_display_id}: {}.",
         window.id(),
-        other.id(),
         other.width() / 2,
     );
-    let center = other.bounds().center().x;
-    let target_display_id = other.id();
-
-    let Some(size) = windows.size(entity) else {
-        return;
-    };
+    let center = other_bounds.center().x;
     let width_ratio =
         (source_viewport_width > 0).then(|| f64::from(size.x) / f64::from(source_viewport_width));
-    let dest = other.bounds().min.with_x(center - size.x / 2);
-    commands.reposition_entity(entity, dest);
+    let dest = other_bounds.min.with_x(center - size.x / 2);
 
-    if matches!(move_focus, MoveFocus::Follow) {
-        window_manager.warp_mouse(other.bounds().center());
+    if matches!(move_focus, MoveFocus::Follow) && config.mouse_follows_focus() {
+        window_manager.warp_mouse(other_bounds.center());
     }
 
-    // Remove the window from the source strip.
+    // Move a tabbed or native-tab group as one unit. Computed before removal,
+    // since the group can't be determined once its members are gone.
+    let group = active_display.strip().relocation_group(entity);
+    let moving_entities = group
+        .as_ref()
+        .map_or_else(|| vec![entity], |group| group.members().to_vec());
+    for &moving_entity in &moving_entities {
+        commands.reposition_entity(moving_entity, dest);
+    }
+
+    // Remove the group from the source strip.
     let source_neighbour = active_display
-        .active_strip()
+        .strip()
         .left_neighbour(entity)
-        .or_else(|| active_display.active_strip().right_neighbour(entity));
-    active_display.active_strip().remove(entity);
+        .or_else(|| active_display.strip().right_neighbour(entity));
+    for &moving_entity in &moving_entities {
+        active_display.active_strip().remove(moving_entity);
+    }
     if let Some(neighbour) = source_neighbour {
         commands.reshuffle_around(neighbour);
+        if matches!(move_focus, MoveFocus::Stay) {
+            commands.focus_entity(neighbour, false);
+        }
     }
 
-    if matches!(move_focus, MoveFocus::Stay)
-        && let Some(neighbour) = source_neighbour
-    {
-        commands.focus_entity(neighbour, false);
-    }
+    // Insert into the target display's selected strip and guard against stale
+    // SkyLight Space membership while the window animates across displays.
+    target_strip.append_relocation_group(entity, group.as_ref());
+    ColumnInTransit::spawn(moving_entities.clone(), &mut commands);
 
-    // Insert into the target display's selected strip.
-    if let Ok(target_space_id) = window_manager.active_display_space(target_display_id)
-        && let Some((mut target_strip, child)) = other_workspaces
-            .iter_mut()
-            .find(|(strip, _)| strip.id() == target_space_id)
-    {
-        target_strip.append(entity);
-        commands.reshuffle_around(entity);
-
-        // Add a delayed refresh of the window size - because the other display can have different bounds.
-        let display_entity = child.parent();
-        let moved_window = entity;
-        let refresh_size = move |windows: Query<&Bounds, With<Window>>,
-                                 displays: Query<(&Display, Option<&DockPosition>)>,
-                                 mut commands: Commands,
-                                 config: Res<Config>| {
-            let Ok((display, dock)) = displays.get(display_entity) else {
-                return;
-            };
-            let viewport_bounds = display.actual_display_bounds(dock, &config);
-            if let Ok(Bounds(bounds)) = windows.get(moved_window) {
-                debug!("Refreshing size of window {entity}");
-                // Preserve the window's width ratio relative to the target
-                // display's usable viewport (dock- and padding-adjusted), so a
-                // fixed dock is accounted for consistently with the source.
-                let width = width_ratio.map_or(bounds.x, |ratio| {
-                    round_px(ratio * f64::from(viewport_bounds.width()))
-                });
-                let size = Size::new(width, viewport_bounds.height());
-                commands.resize_entity(moved_window, size);
-                commands.reshuffle_around(moved_window);
-            }
-        };
-        let system_id = commands.register_system(refresh_size);
-        Timeout::callback(Duration::from_millis(150), system_id, &mut commands);
+    let display_entity = child.parent();
+    if matches!(move_focus, MoveFocus::Follow) {
+        if let Ok(mut strip) = commands.get_entity(target_strip_entity) {
+            strip.try_insert(ActiveWorkspaceMarker);
+        }
+        if let Ok(mut display) = commands.get_entity(display_entity) {
+            display.try_insert(ActiveDisplayMarker);
+        }
     }
+    commands.reshuffle_around(entity);
+    schedule_cross_display_resize(
+        entity,
+        moving_entities,
+        display_entity,
+        width_ratio,
+        true,
+        &mut commands,
+    );
 }
 
-/// Moves the mouse pointer to the next available display.
+/// Moves the mouse pointer to the next available display, or to a named one.
 #[instrument(level = Level::DEBUG, skip_all)]
 fn mouse_to_next_display(
     mut messages: MessageReader<Event>,
+    overview: OverviewKeyboard,
     windows: Windows,
-    layout_strips: Query<(&LayoutStrip, Entity)>,
+    layout_strips: Query<(&LayoutStrip, Entity, Has<SelectedVirtualMarker>)>,
     displays: Query<&Display>,
     window_manager: Res<WindowManager>,
     mut commands: Commands,
 ) {
-    if !messages.read().any(|event| {
-        matches!(
-            event,
-            Event::Command {
-                command: Command::Mouse(MouseMove::ToNextDisplay),
-            }
-        )
-    }) {
+    if overview.owns_input() {
+        messages.clear();
         return;
     }
-
-    let Some(cursor_position) = window_manager.cursor_position().map(origin_from) else {
+    let Some(target) = messages.read().find_map(|event| match &event {
+        Event::Command {
+            command: Command::Mouse(MouseMove::ToNextDisplay),
+        } => Some(None),
+        Event::Command {
+            command: Command::Mouse(MouseMove::ToDisplay(id)),
+        } => Some(Some(*id)),
+        _ => None,
+    }) else {
         return;
     };
-    let Some(other) = displays
-        .into_iter()
-        .find(|display| !display.bounds().contains(cursor_position))
-    else {
-        debug!("no other display to move mouse to.");
+
+    let other = if let Some(id) = target {
+        displays.into_iter().find(|display| display.id() == id)
+    } else {
+        let Some(cursor_position) = window_manager.cursor_position().map(origin_from) else {
+            return;
+        };
+        displays
+            .into_iter()
+            .find(|display| !display.bounds().contains(cursor_position))
+    };
+    let Some(other) = other else {
+        debug!("no other display to move mouse to: {target:?}.");
         return;
     };
     let Some((other_strip, _)) = window_manager
         .active_display_space(other.id())
         .ok()
-        .and_then(|id| layout_strips.iter().find(|(strip, _)| strip.id() == id))
+        .and_then(|id| {
+            layout_strips
+                .iter()
+                .filter(|(strip, _, _)| strip.id() == id)
+                .min_by_key(|(strip, _, selected)| (!*selected, strip.virtual_index))
+                .map(|(strip, entity, _)| (strip, entity))
+        })
     else {
         return;
     };
 
     let visible_width = |frame: IRect| other.bounds().intersect(frame).width();
     let Some((frame, entity)) = other_strip
-        .all_windows()
-        .iter()
-        .filter_map(|entity| windows.frame(*entity).zip(Some(*entity)))
+        .window_iter()
+        .filter(|&entity| !other_strip.is_parked_tab(entity))
+        .filter_map(|entity| windows.frame(entity).zip(Some(entity)))
         .max_by(|left, right| {
             if visible_width(left.0) < visible_width(right.0) {
                 std::cmp::Ordering::Less
@@ -1291,7 +1773,7 @@ fn mouse_to_next_display(
 
 /// Distributes heights equally among all windows in the currently focused stack.
 fn equalize_column(
-    mut messages: MessageReader<Event>,
+    mut messages: WindowCommands,
     current_focus: Single<(&Window, Entity), With<FocusedMarker>>,
     windows: Windows,
     active_display: ActiveDisplay,
@@ -1307,6 +1789,9 @@ fn equalize_column(
 
     let (_, entity) = *current_focus;
     let active_strip = active_display.active_strip();
+    if active_strip.is_tabbed_display(entity) {
+        return;
+    }
     let Ok(column) = active_strip
         .index_of(entity)
         .and_then(|index| active_strip.get(index))
@@ -1331,7 +1816,7 @@ fn equalize_column(
 
 /// Makes all columns in the active strip the same width as the focused window.
 fn balance_strip(
-    mut messages: MessageReader<Event>,
+    mut messages: WindowCommands,
     windows: Windows,
     active_display: ActiveDisplay,
     mut commands: Commands,
@@ -1378,9 +1863,10 @@ fn balance_strip(
 /// when it overflows right. No resize — the window keeps its current size.
 /// Bypasses the lazy-viewport check since the user explicitly asked to reveal.
 fn snap_window(
-    mut messages: MessageReader<Event>,
+    mut messages: WindowCommands,
     windows: Windows,
     active_display: ActiveDisplay,
+    strips: StripPositions,
     config: Res<Config>,
     mut commands: Commands,
 ) {
@@ -1394,35 +1880,120 @@ fn snap_window(
     let Some((_, entity)) = windows.focused() else {
         return;
     };
-    let Some(layout_position) = windows.layout_position(entity) else {
+    let Some(strip_position) =
+        snap_strip_position(entity, &windows, &active_display, &strips, &config)
+    else {
         return;
     };
-    let Some(mut frame) = windows.moving_frame(entity) else {
-        return;
-    };
+    reposition_strip_to_snap(strip_position, &active_display, &windows, &mut commands);
+}
 
-    let display_bounds = active_display.actual_bounds(&config);
+fn snap_strip_position(
+    entity: Entity,
+    windows: &Windows,
+    active_display: &ActiveDisplay,
+    strips: &StripPositions,
+    config: &Config,
+) -> Option<Origin> {
+    let layout_position = windows.layout_position(entity)?;
+    let mut frame = windows.moving_frame(entity)?;
+    let strip_entity = active_display.active_strip_entity();
+    // If the strip is currently rubber-band stretched past a bound, snap from
+    // its resting bound rather than freezing the temporary stretch offset.
+    if let Ok((_, None, Some(scroll))) = strips.get(strip_entity)
+        && let Some(end) = scroll.past_end()
+    {
+        let width = frame.width();
+        frame.min.x = layout_position.0.x + round_px(end);
+        frame.max.x = frame.min.x + width;
+    }
+
+    let display_bounds = active_display.actual_bounds(config);
 
     // Clamp the frame into the display and reposition the *strip* (not the
     // window) so the layout stays consistent.
     let size = frame.size();
     frame.min = clamp_origin_to_viewport(frame.min, size, display_bounds);
-    frame.max = frame.min + size;
+    let mut strip_position = frame.min - layout_position.0;
+    // Snapping is horizontal only. Keep the strip's target y so snapping a
+    // shorter or vertically displaced window does not move the strip vertically.
+    if let Some(target_y) = strip_target_y(strip_entity, strips) {
+        strip_position.y = target_y;
+    }
+    Some(strip_position)
+}
 
-    let strip_position = frame.min - layout_position.0;
+/// A page gesture reveals a mouse-focused window that is clipped on the side
+/// being swiped toward before advancing focus to the next window.
+fn reveal_clipped_page(
+    direction: &Direction,
+    focused_entity: Entity,
+    windows: &Windows,
+    active_display: &ActiveDisplay,
+    paging: &mut PagingFocusParams,
+    commands: &mut Commands,
+) -> bool {
+    if !active_display.active_strip().contains(focused_entity) {
+        return false;
+    }
+    let Some(frame) = windows.moving_frame(focused_entity) else {
+        return false;
+    };
+    let bounds = active_display.actual_bounds(&paging.config);
+    let clipped_on_swipe_side = match direction {
+        Direction::West => frame.min.x < bounds.min.x,
+        Direction::East => frame.max.x > bounds.max.x,
+        _ => false,
+    };
+    if !clipped_on_swipe_side {
+        return false;
+    }
+
+    let Some(target) = snap_strip_position(
+        focused_entity,
+        windows,
+        active_display,
+        &paging.strip_positions,
+        &paging.config,
+    ) else {
+        return false;
+    };
+    let Ok((position, reposition, _)) = paging
+        .strip_positions
+        .get(active_display.active_strip_entity())
+    else {
+        return false;
+    };
+    if target == reposition.map_or(position.0, |pending| pending.0) {
+        return false;
+    }
+
+    reposition_strip_to_snap(target, active_display, windows, commands);
+    if paging.config.swipe_gesture_haptics() {
+        paging.haptics.write(PageHapticRequest);
+    }
+    true
+}
+
+fn reposition_strip_to_snap(
+    strip_position: Origin,
+    active_display: &ActiveDisplay,
+    windows: &Windows,
+    commands: &mut Commands,
+) {
     let strip_entity = active_display.active_strip_entity();
     commands.reposition_entity(strip_entity, strip_position);
     mark_manual_offset(
         strip_entity,
         active_display.active_strip(),
-        &windows,
-        &mut commands,
+        windows,
+        commands,
     );
 }
 
 #[instrument(level = Level::DEBUG, skip_all)]
 pub fn stack_windows_handler(
-    mut messages: MessageReader<Event>,
+    mut messages: WindowCommands,
     windows: Windows,
     mut active_display: ActiveDisplayMut,
     // config: Res<Config>,
@@ -1439,16 +2010,34 @@ pub fn stack_windows_handler(
         .and_then(|(_, entity)| windows.get_managed(entity))
         && unmanaged.is_none()
     {
+        let strip_ref = active_display.strip();
+        let can_change = if *stack {
+            strip_ref.can_stack(entity)
+        } else {
+            strip_ref.can_unstack(entity)
+        };
+        if !can_change {
+            return;
+        }
         if windows.full_width(entity).is_some()
             && let Ok(mut entity_commands) = commands.get_entity(entity)
         {
             entity_commands.try_remove::<FullWidthMarker>();
         }
+        let strip_entity = active_display.active_strip_entity();
         let strip = active_display.active_strip();
-        if *stack {
-            _ = strip.stack(entity);
+        let changed = if *stack {
+            strip.stack(entity)
         } else {
-            _ = strip.unstack(entity);
+            strip.unstack(entity)
+        };
+        if changed.is_err() {
+            return;
+        }
+
+        // A layout command replaces the touchpad's placement target.
+        if let Ok(mut entity_commands) = commands.get_entity(strip_entity) {
+            entity_commands.try_remove::<Scrolling>();
         }
 
         // Stacking/unstacking moves the focused window to a new column slot
@@ -1460,13 +2049,123 @@ pub fn stack_windows_handler(
     }
 }
 
+/// Pulls the column to the right of the focused window's column into it —
+/// the mirror of `window_stack` in the opposite direction. The focused
+/// window's own column survives at its position and never moves, so
+/// (unlike `window_stack`/`window_unstack`) focus doesn't need to be
+/// touched here at all.
+#[instrument(level = Level::DEBUG, skip_all)]
+pub fn consume_windows_handler(
+    mut messages: WindowCommands,
+    windows: Windows,
+    mut active_display: ActiveDisplayMut,
+    mut commands: Commands,
+) {
+    if filter_window_operations(&mut messages, |op| matches!(op, Operation::Consume))
+        .next()
+        .is_none()
+    {
+        return;
+    }
+
+    if let Some((_, entity, unmanaged)) = windows
+        .focused()
+        .and_then(|(_, entity)| windows.get_managed(entity))
+        && unmanaged.is_none()
+    {
+        let strip = active_display.strip();
+        let Ok(index) = strip.index_of(entity) else {
+            return;
+        };
+        let Ok(own_col) = strip.get(index) else {
+            return;
+        };
+        let Ok(neighbor_col) = strip.get(index + 1) else {
+            return;
+        };
+        if matches!(own_col, Column::Fullscren(_)) || matches!(neighbor_col, Column::Fullscren(_)) {
+            return;
+        }
+        let consumed_entities: Vec<Entity> = neighbor_col.window_iter().collect();
+
+        for target in std::iter::once(entity).chain(consumed_entities) {
+            if windows.full_width(target).is_some()
+                && let Ok(mut entity_commands) = commands.get_entity(target)
+            {
+                entity_commands.try_remove::<FullWidthMarker>();
+            }
+        }
+        let strip_entity = active_display.active_strip_entity();
+        if active_display.active_strip().consume(entity).is_err() {
+            return;
+        }
+        if let Ok(mut entity_commands) = commands.get_entity(strip_entity) {
+            entity_commands.try_remove::<Scrolling>();
+        }
+        commands.reshuffle_around(entity);
+    }
+}
+
+/// Pulls the focused window out of its stack into its own column to the
+/// right — mechanically identical to `window_unstack` — but leaves focus
+/// on a sibling remaining in the stack instead of following the ejected
+/// window out.
+#[instrument(level = Level::DEBUG, skip_all)]
+pub fn expel_windows_handler(
+    mut messages: WindowCommands,
+    windows: Windows,
+    mut active_display: ActiveDisplayMut,
+    mut commands: Commands,
+) {
+    if filter_window_operations(&mut messages, |op| matches!(op, Operation::Expel))
+        .next()
+        .is_none()
+    {
+        return;
+    }
+
+    if let Some((_, entity, unmanaged)) = windows
+        .focused()
+        .and_then(|(_, entity)| windows.get_managed(entity))
+        && unmanaged.is_none()
+    {
+        // Compute the sibling to keep focus on *before* unstacking — the
+        // structural position `entity` occupies now is exactly what's
+        // needed to find it, and it's gone once `unstack` removes `entity`
+        // from the stack. Prefer the next item, falling back to the
+        // previous one when `entity` is last — same order
+        // `tab_display_sibling` uses for the analogous tabbed-display case.
+        let strip = active_display.strip();
+        let Some(sibling) = get_window_in_direction(&Direction::South, entity, strip)
+            .or_else(|| get_window_in_direction(&Direction::North, entity, strip))
+        else {
+            return;
+        };
+
+        if windows.full_width(entity).is_some()
+            && let Ok(mut entity_commands) = commands.get_entity(entity)
+        {
+            entity_commands.try_remove::<FullWidthMarker>();
+        }
+        let strip_entity = active_display.active_strip_entity();
+        if active_display.active_strip().unstack(entity).is_err() {
+            return;
+        }
+        if let Ok(mut entity_commands) = commands.get_entity(strip_entity) {
+            entity_commands.try_remove::<Scrolling>();
+        }
+        focus_with_verification(sibling, Some(entity), None, &mut commands);
+        commands.reshuffle_around(sibling);
+    }
+}
+
 /// Toggles the focused window's stack between a normal split display and a
 /// tabbed display (one window visible at a time, sharing the full column
 /// rect — cycle with the existing `Focus` North/South directions). A no-op
 /// on anything that isn't a multi-window `Column::Stack`.
 #[instrument(level = Level::DEBUG, skip_all)]
 pub fn toggle_tabbed_display_handler(
-    mut messages: MessageReader<Event>,
+    mut messages: WindowCommands,
     windows: Windows,
     mut active_display: ActiveDisplayMut,
     mut commands: Commands,
@@ -1485,12 +2184,24 @@ pub fn toggle_tabbed_display_handler(
         .and_then(|(_, entity)| windows.get_managed(entity))
         && unmanaged.is_none()
     {
-        let strip = active_display.active_strip();
-        // `None` means the toggle wasn't applicable (not in a multi-window
-        // Stack) — stay silent rather than reporting it the same way as a
-        // real "turned tabs off", which previously made repeated presses on
-        // a non-stacked window look like a stuck toggle.
-        if let Some(now_tabbed) = strip.toggle_tabbed_display(entity) {
+        // Check via `&LayoutStrip` first so a no-op press on a non-stacked
+        // window doesn't mark `LayoutStrip` changed or flash a message.
+        let strip = active_display.strip();
+        let Some(Column::Stack(items)) = strip
+            .index_of(entity)
+            .ok()
+            .and_then(|idx| strip.get(idx).ok())
+            .filter(|col| matches!(col, Column::Stack(items) if items.len() >= 2))
+        else {
+            return;
+        };
+        for member in items.iter().flat_map(StackItem::window_iter) {
+            if let Ok(mut entity_commands) = commands.get_entity(member) {
+                entity_commands
+                    .try_remove::<(RepositionMarker, ResizeMarker, ResizeAnchor, AwaitResize)>();
+            }
+        }
+        if let Some(now_tabbed) = active_display.active_strip().toggle_tabbed_display(entity) {
             commands.reshuffle_around(entity);
             commands.flash_message(
                 if now_tabbed { "Tabs on" } else { "Tabs off" }.to_string(),
@@ -1603,9 +2314,8 @@ fn print_internal_state_handler(
             .filter(|child| child.0.parent() == display_entity)
         {
             let windows = strip
-                .all_windows()
-                .iter()
-                .filter_map(|entity| windows.get(*entity).ok())
+                .window_iter()
+                .filter_map(|entity| windows.get(entity).ok())
                 .inspect(|(_, entity, _, _)| {
                     seen.insert(*entity);
                 })
@@ -1793,5 +2503,31 @@ mod tests {
             pick_nearest_in_direction(&Direction::Last, focused, candidates),
             None,
         );
+    }
+
+    #[test]
+    fn step_ratio_clamps_within_bounds_without_jumping_out_of_range_ratios() {
+        let approx = |actual: f64, expected: f64| {
+            assert!(
+                (actual - expected).abs() < 1e-12,
+                "expected {expected}, got {actual}"
+            );
+        };
+
+        // Normal clamping within [min_ratio, 1.0].
+        approx(step_ratio(0.9, ResizeDirection::Grow, 0.25, 0.25), 1.0);
+        approx(step_ratio(0.3, ResizeDirection::Shrink, 0.25, 0.25), 0.25);
+
+        // Already oversized (> 1.0): Grow holds steady, Shrink steps back down.
+        approx(step_ratio(1.5, ResizeDirection::Grow, 0.25, 0.25), 1.5);
+        approx(step_ratio(1.5, ResizeDirection::Shrink, 0.25, 0.25), 1.25);
+
+        // Already below min_ratio: Shrink holds steady, Grow steps back up.
+        approx(step_ratio(0.15, ResizeDirection::Shrink, 0.25, 0.25), 0.15);
+        approx(step_ratio(0.15, ResizeDirection::Grow, 0.25, 0.25), 0.4);
+
+        // Vertical floor (min_ratio = 0.0) allows shrinking below a large step.
+        approx(step_ratio(0.5, ResizeDirection::Shrink, 0.5, 0.0), 0.0);
+        approx(step_ratio(0.75, ResizeDirection::Shrink, 0.5, 0.0), 0.25);
     }
 }

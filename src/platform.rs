@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use accessibility_sys::{AXError, AXObserverRef, AXUIElementRef};
 use objc2::MainThreadMarker;
@@ -7,31 +7,37 @@ use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventMask, NSEventModifierFlags,
     NSEventType,
 };
-use objc2_core_foundation::CFString;
+use objc2_core_foundation::{CFRunLoop, CFRunLoopRunResult, CFString, kCFRunLoopDefaultMode};
+use objc2_core_graphics::CGDirectDisplayID;
 use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSProcessInfo};
 use std::ffi::{c_short, c_void};
 use std::pin::Pin;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tracing::error;
+use std::time::{Duration, Instant};
+use tracing::{error, trace};
 
 use crate::config::{CONFIGURATION_FILE, Config};
 use crate::errors::{Error, Result};
 use crate::events::{Event, EventSender};
 use crate::manager::{check_ax_privilege, check_separate_spaces};
 use crate::platform::display::PinnedDisplayHandler;
+use crate::platform::frame_pacer::DisplayFramePacer;
 use crate::platform::input::{PinnedInputHandler, TapHealth};
 use crate::platform::notify::{NotifyHandler, PinnedNotifyHandler};
 use crate::platform::process::PinnedProcessHandler;
 use display::DisplayHandler;
 use input::InputHandler;
 use mission_control::MissionControlHandler;
+pub(crate) use mission_control::dock_pid;
 use process::ProcessHandler;
 pub use process::ProcessSerialNumber;
 pub use workspace::WorkspaceObserver;
 
 pub(crate) mod app_launcher;
 mod display;
+mod frame_pacer;
+pub(crate) mod haptics;
 pub(crate) mod input;
 mod mission_control;
 pub mod notify;
@@ -189,36 +195,43 @@ impl EventLoopWaker {
         let Some(app) = self.app.get() else {
             return;
         };
-        if self.pending.swap(true, Ordering::AcqRel) {
+        if self.pending.swap(true, Ordering::SeqCst) {
             return;
         }
-        let Some(event) = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
-            NSEventType::ApplicationDefined,
-            NSPoint::ZERO,
-            NSEventModifierFlags::empty(),
-            0.0,
-            0,
-            None,
-            WAKE_EVENT_SUBTYPE,
-            0,
-            0,
-        ) else {
-            // Nothing else will clear the flag, so drop it here or the pump is
-            // never woken again.
-            self.pending.store(false, Ordering::Release);
-            error!("unable to create wake-up event");
-            return;
-        };
-        // SAFETY: `postEvent:atStart:` is callable from any thread.
-        let app = unsafe { app.as_ref() };
-        // Appended, not pushed to the front, so it can't reorder real input.
-        app.postEvent_atStart(&event, false);
+        autoreleasepool(|_| {
+            let Some(event) = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+                NSEventType::ApplicationDefined,
+                NSPoint::ZERO,
+                NSEventModifierFlags::empty(),
+                0.0,
+                0,
+                None,
+                WAKE_EVENT_SUBTYPE,
+                0,
+                0,
+            ) else {
+                // Nothing else will clear the flag, so drop it here or the pump is
+                // never woken again.
+                self.pending.store(false, Ordering::SeqCst);
+                error!("unable to create wake-up event");
+                return;
+            };
+            // SAFETY: `postEvent:atStart:` is callable from any thread.
+            let app = unsafe { app.as_ref() };
+            // Appended, not pushed to the front, so it can't reorder real input.
+            app.postEvent_atStart(&event, false);
+        });
     }
 
-    /// Re-arms the waker. Must be called before the pump waits, not after:
-    /// clearing afterward could erase a wake-up that arrived in between.
+    /// Re-arms the waker right after draining Cocoa's event queue and before
+    /// reading `incoming_events` or worker completion state.
+    ///
+    /// With `SeqCst` ordering on `pending`, any producer that finished before
+    /// `rearm()` is visible to this frame's drain/settle pass, and any producer
+    /// that runs after `rearm()` observes `false` and posts a fresh wake event
+    /// for the next wait.
     fn rearm(&self) {
-        self.pending.store(false, Ordering::Release);
+        self.pending.store(false, Ordering::SeqCst);
     }
 
     /// True for the synthetic event [`Self::wake`] posts.
@@ -233,6 +246,32 @@ impl Default for EventLoopWaker {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Upper bound on a single display-link wait. A display that is asleep,
+/// disconnected or mid-reconfiguration stops delivering callbacks; past this
+/// the pass gives up and drains normally rather than wedging the daemon.
+/// This allows for delayed callbacks on 24–30 Hz displays.
+const DISPLAY_LINK_SAFETY_TIMEOUT: Duration = Duration::from_millis(100);
+
+fn wait_for_display_callback(
+    budget: Duration,
+    frame_fired: impl Fn() -> bool,
+    mut run_loop: impl FnMut(Duration) -> CFRunLoopRunResult,
+) -> bool {
+    let start = Instant::now();
+    while !frame_fired() {
+        let remaining = budget.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return false;
+        }
+        if run_loop(remaining) != CFRunLoopRunResult::HandledSource {
+            // An empty, stopped or timed-out run loop can't keep this wait
+            // alive. A display callback may still have fired on its last turn.
+            return frame_fired();
+        }
+    }
+    true
 }
 
 /// `PlatformCallbacks` aggregates and manages all platform-specific event handlers and observers.
@@ -253,6 +292,8 @@ pub struct PlatformCallbacks {
     /// Handler for Core Graphics display reconfiguration events.
     display_handler: Option<PinnedDisplayHandler>,
     notify_handler: Option<PinnedNotifyHandler>,
+    /// Paces active frames to the refresh of the display being animated on.
+    frame_pacer: DisplayFramePacer,
 }
 
 impl PlatformCallbacks {
@@ -292,6 +333,7 @@ impl PlatformCallbacks {
             display_handler: None,
             notify_handler: None,
             events,
+            frame_pacer: DisplayFramePacer::new(main_thread_marker),
         })
     }
 
@@ -300,7 +342,8 @@ impl PlatformCallbacks {
     ///
     /// # Returns
     ///
-    /// `Ok(())` if all handlers are set up successfully, otherwise `Err(Error)`.
+    /// Returns the shared input configuration when all handlers are set up successfully,
+    /// otherwise `Err(Error)`.
     ///
     /// # Side Effects
     ///
@@ -308,7 +351,7 @@ impl PlatformCallbacks {
     /// - Requests Accessibility permissions if not already granted.
     /// - Activates `CGEventTap`, `CGDisplayReconfigurationCallback`, `AXObserver` for Mission Control,
     ///   `NSWorkspace` observers, and Carbon process event handlers.
-    pub fn setup_handlers(&mut self) -> Result<()> {
+    pub fn setup_handlers(&mut self, dragging: Arc<AtomicBool>) -> Result<Config> {
         if !check_ax_privilege() {
             return Err(Error::PermissionDenied(
                 "Accessibility permissions are required. Please enable them in System Preferences -> Security & Privacy -> Privacy -> Accessibility.".to_string(),
@@ -324,7 +367,8 @@ impl PlatformCallbacks {
 
         let config = Config::load(CONFIGURATION_FILE.as_deref())?;
         self.events.send(Event::InitialConfig(config.clone()))?;
-        self.event_handler = Some(InputHandler::new(self.events.clone(), config).start()?);
+        self.event_handler =
+            Some(InputHandler::new(self.events.clone(), config.clone(), dragging).start()?);
 
         self.notify_handler = Some(NotifyHandler::new(self.events.clone()).start()?);
         self.display_handler = Some(DisplayHandler::new(self.events.clone()).start()?);
@@ -334,7 +378,8 @@ impl PlatformCallbacks {
         self.mission_control_observer.observe()?;
         self.workspace_observer.start();
 
-        self.events.send(Event::ProcessesLoaded)
+        self.events.send(Event::ProcessesLoaded)?;
+        Ok(config)
     }
 
     /// Checks the input tap still delivers events and revives it when it does
@@ -348,16 +393,65 @@ impl PlatformCallbacks {
         unsafe { handler.as_mut().get_unchecked_mut() }.ensure_tap_alive()
     }
 
-    /// Returns `true` when at least one event was dispatched this pass.
-    pub fn pump_cocoa_event_loop(&mut self, timeout: f64) -> bool {
-        // Re-armed before the wait, not after it — see [`EventLoopWaker::rearm`].
-        self.events.waker().rearm();
+    /// Blocks until the active display's link fires, or the safety timeout
+    /// expires. Returns `true` when a frame callback actually arrived.
+    ///
+    /// The link is a run-loop source, not an `NSEvent`, so
+    /// `nextEventMatchingMask:` cannot wait on it. Driving the run loop
+    /// directly still services the window-server source, which leaves any
+    /// `NSEvent` it produced queued for the drain that follows.
+    fn wait_for_frame(&self) -> bool {
+        let fired = wait_for_display_callback(
+            DISPLAY_LINK_SAFETY_TIMEOUT,
+            || self.frame_pacer.frame_fired(),
+            |remaining| {
+                CFRunLoop::run_in_mode(
+                    unsafe { kCFRunLoopDefaultMode },
+                    remaining.as_secs_f64(),
+                    true,
+                )
+            },
+        );
+        if !fired {
+            trace!("display link wait ended without a callback");
+        }
+        fired
+    }
 
+    /// Returns `true` when at least one event was dispatched this pass.
+    ///
+    /// When given `display_id`, use that display as the clock for this
+    /// pass. Fall back to `timeout` when its link is unavailable.
+    pub fn pump_cocoa_event_loop(
+        &mut self,
+        timeout: f64,
+        display_id: Option<CGDirectDisplayID>,
+    ) -> bool {
         autoreleasepool(|_| {
+            // Falls through to the ramped timeout below when there is no frame
+            // in flight, on macOS 13, or when the link could not be created.
+            // Keep the link active across paced frames so it can follow the
+            // display's cadence until motion ends.
+            let paced = if let Some(id) = display_id {
+                self.frame_pacer.arm(id)
+            } else {
+                self.frame_pacer.pause();
+                false
+            };
+            if paced && !self.wait_for_frame() {
+                self.frame_pacer.fall_back_to_timer();
+            }
+
             // Only the *first* dequeue may block. Once something has arrived,
             // the rest of the queue is drained with an already-past deadline so
             // the pass ends as soon as the queue is empty.
-            let mut deadline = NSDate::dateWithTimeIntervalSinceNow(timeout);
+            //
+            // A paced pass has already done its waiting, so it only drains.
+            let mut deadline = if paced {
+                NSDate::distantPast()
+            } else {
+                NSDate::dateWithTimeIntervalSinceNow(timeout)
+            };
             let mut dispatched = false;
 
             // nextEventMatchingMask:untilDate:inMode:dequeue:
@@ -384,6 +478,11 @@ impl PlatformCallbacks {
                 dispatched = true;
             }
 
+            // Re-arm after draining Cocoa's queue and before `pump_events`
+            // drains `incoming_events` / runs the ECS frame, so wake-ups
+            // arriving during frame processing always post a new event.
+            self.events.waker().rearm();
+
             // `updateWindows` walks every window sending `update`; skip it on an
             // idle pass that dequeued nothing.
             if dispatched {
@@ -395,20 +494,20 @@ impl PlatformCallbacks {
 }
 
 impl Modifiers {
+    const GROUPS: [Modifiers; 5] = [
+        Modifiers::ALT,
+        Modifiers::SHIFT,
+        Modifiers::CMD,
+        Modifiers::CTRL,
+        Modifiers::FN,
+    ];
+
     /// Returns true if `event` satisfies this binding's modifier requirements.
-    /// For each modifier group (alt, shift, cmd, ctrl):
+    /// For each modifier group (alt, shift, cmd, ctrl, fn):
     ///   - If the binding requires the group, the event must have at least one matching side bit.
     ///   - If the binding does NOT require the group, the event must not have any bits from that group.
     pub fn matches(self, event: Modifiers) -> bool {
-        const GROUPS: [Modifiers; 5] = [
-            Modifiers::ALT,
-            Modifiers::SHIFT,
-            Modifiers::CMD,
-            Modifiers::CTRL,
-            Modifiers::FN,
-        ];
-
-        for group in GROUPS {
+        for group in Self::GROUPS {
             let bind_group = self & group;
             let event_group = event & group;
 
@@ -429,6 +528,26 @@ impl Modifiers {
         }
         true
     }
+
+    /// Returns true if every modifier required by `self` is held in `event`,
+    /// allowing extra modifiers to be held at the same time.
+    ///
+    /// Side-specific bits (`lalt`, `rcmd`, ...) require that exact side; group
+    /// masks (`alt`, `cmd`, ...) accept either side. An empty `self` never matches.
+    #[must_use]
+    pub fn is_held_in(self, event: Modifiers) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+
+        for group in Self::GROUPS {
+            let required = self & group;
+            if !required.is_empty() && (required & event).is_empty() {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// Cached macOS major version (e.g. 14 for Sonoma, 15 for Sequoia).
@@ -443,6 +562,58 @@ pub fn macos_major_version() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::Modifiers;
+
+    #[test]
+    fn display_wait_ignores_one_unrelated_source() {
+        use std::cell::Cell;
+
+        use super::{CFRunLoopRunResult, Duration, wait_for_display_callback};
+
+        let calls = Cell::new(0);
+        assert!(wait_for_display_callback(
+            Duration::from_secs(30),
+            || calls.get() == 2,
+            |_| {
+                calls.set(calls.get() + 1);
+                CFRunLoopRunResult::HandledSource
+            },
+        ));
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn display_wait_falls_back_when_the_run_loop_finishes_stops_or_times_out() {
+        use super::{CFRunLoopRunResult, Duration, wait_for_display_callback};
+
+        for result in [
+            CFRunLoopRunResult::Finished,
+            CFRunLoopRunResult::Stopped,
+            CFRunLoopRunResult::TimedOut,
+        ] {
+            let mut calls = 0;
+            assert!(!wait_for_display_callback(
+                Duration::from_secs(30),
+                || false,
+                |_| {
+                    calls += 1;
+                    assert_eq!(calls, 1, "a terminal result must stop the wait");
+                    result
+                },
+            ));
+            assert_eq!(calls, 1);
+        }
+    }
+
+    #[test]
+    fn display_wait_does_not_reenter_after_the_deadline() {
+        use super::{Duration, wait_for_display_callback};
+
+        assert!(!wait_for_display_callback(
+            Duration::ZERO,
+            || false,
+            |_| { panic!("must not run the loop with no time remaining") }
+        ));
+    }
 
     #[test]
     fn macos_major_version_returns_valid() {
@@ -548,5 +719,24 @@ mod tests {
         assert!(!fn_alt.matches(Modifiers::FN));
         assert!(!fn_alt.matches(Modifiers::LALT));
         assert!(!fn_alt.matches(Modifiers::FN | Modifiers::LALT | Modifiers::LSHIFT));
+    }
+
+    #[test]
+    fn is_held_in_allows_extra_modifiers_and_respects_sides() {
+        assert!(!Modifiers::empty().is_held_in(Modifiers::empty()));
+        assert!(!Modifiers::empty().is_held_in(Modifiers::FN));
+
+        assert!(Modifiers::FN.is_held_in(Modifiers::FN));
+        assert!(Modifiers::FN.is_held_in(Modifiers::FN | Modifiers::LALT));
+        assert!(!Modifiers::FN.is_held_in(Modifiers::LALT));
+
+        assert!(Modifiers::ALT.is_held_in(Modifiers::LALT | Modifiers::LCMD));
+        assert!(Modifiers::ALT.is_held_in(Modifiers::RALT | Modifiers::FN));
+        assert!(Modifiers::LCTRL.is_held_in(Modifiers::LCTRL | Modifiers::LSHIFT));
+        assert!(!Modifiers::LCTRL.is_held_in(Modifiers::RCTRL));
+
+        let combo = Modifiers::CTRL | Modifiers::ALT;
+        assert!(combo.is_held_in(Modifiers::LCTRL | Modifiers::RALT | Modifiers::FN));
+        assert!(!combo.is_held_in(Modifiers::LCTRL | Modifiers::FN));
     }
 }

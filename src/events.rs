@@ -1,8 +1,8 @@
+use crate::types::wire::{Response, ScriptStateRequest};
 use bevy::ecs::message::Message;
 use objc2::rc::Retained;
 use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::CGDirectDisplayID;
-use paneru_shared_types::wire::{Response, ScriptStateRequest};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
@@ -43,6 +43,35 @@ pub type Reply = async_channel::Sender<Response>;
 /// appear on [`Event`] too, for the Lua bridge and IPC subscribers.
 #[derive(Clone, Debug, Message)]
 pub struct InputEvent(pub Event);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MouseButton {
+    Left,
+    Right,
+}
+
+/// Overview commands, gestures, capture completions, and environment changes
+/// that invalidate an open overview, republished on their own stream by
+/// [`demux_input_events`](crate::ecs::systems::demux_input_events) so
+/// `overview_handler` stays idle during normal desktop activity.
+#[derive(Clone, Debug, Message)]
+pub struct OverviewEvent(pub Event);
+
+/// Modifier keys held with an overview key press.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools, reason = "one flag per modifier key")]
+pub struct KeyModifiers {
+    pub shift: bool,
+    pub command: bool,
+    pub control: bool,
+    pub option: bool,
+}
+
+impl KeyModifiers {
+    pub const fn any(self) -> bool {
+        self.shift || self.command || self.control || self.option
+    }
+}
 
 /// Several variants carry a payload used only by the Lua bridge
 /// (`src/lua/convert.rs`). The dead-code lint is suppressed only when the
@@ -90,7 +119,11 @@ pub enum Event {
         app_name: String,
         bundle_id: String,
         title: String,
-        frame: paneru_shared_types::state::Frame,
+        /// Accessibility role (e.g. `AXWindow`), when the window reports one.
+        role: Option<String>,
+        /// Accessibility subrole (e.g. `AXDialog`), when the window reports one.
+        subrole: Option<String>,
+        frame: crate::types::state::Frame,
         floating: bool,
         managed: bool,
     },
@@ -117,17 +150,22 @@ pub enum Event {
     MouseDown {
         point: CGPoint,
         modifiers: Modifiers,
+        button: MouseButton,
     },
     /// A mouse up event has occurred.
     MouseUp {
         point: CGPoint,
         modifiers: Modifiers,
+        button: MouseButton,
     },
     /// A mouse drag event has occurred.
     MouseDragged {
         point: CGPoint,
         modifiers: Modifiers,
+        button: MouseButton,
     },
+    /// Escape was pressed during a tiled title-bar drag.
+    CancelDrag,
     /// A mouse move event has occurred.
     MouseMoved {
         point: CGPoint,
@@ -135,7 +173,15 @@ pub enum Event {
     },
 
     /// A swipe gesture has been detected.
-    Swipe { delta: f64, fingers: usize },
+    Swipe {
+        delta: f64,
+        fingers: usize,
+        /// Signed mean horizontal finger travel in centimeters.
+        distance_cm: f64,
+        /// Elapsed source-event time since the finger positions used as the
+        /// displacement anchor. `None` is for synthetic events without a clock.
+        elapsed_secs: Option<f64>,
+    },
 
     /// A vertical trackpad gesture (accumulates delta to threshold before firing).
     VerticalSwipe { delta: f64, fingers: usize },
@@ -143,7 +189,9 @@ pub enum Event {
     /// A single scroll wheel tick for vertical workspace switching (fires immediately).
     VerticalScrollTick { delta: f64 },
 
-    /// A mouse scroll has been detected.
+    /// A modifier-assisted scroll has been detected, normalized to the same
+    /// horizontal sign convention as [`Event::Swipe`] (positive = fingers left /
+    /// forward through the strip).
     Scroll { delta: f64 },
 
     /// Fingers have been placed on the touchpad.
@@ -151,10 +199,44 @@ pub enum Event {
     /// All fingers are up from the touchpad.
     TouchpadUp,
 
+    /// A click on an open overview panel, in absolute CG coordinates.
+    OverviewClick { point: CGPoint },
+    /// Scroll over an open overview panel (point in absolute CG coordinates,
+    /// deltas in points, natural direction already applied).
+    OverviewScroll { point: CGPoint, dx: f64, dy: f64 },
+    /// Escape pressed while an overview panel had key focus: close back to
+    /// how things were.
+    OverviewDismiss,
+    /// Return pressed while an overview panel had key focus: close into
+    /// what the overview shows.
+    OverviewAccept,
+    /// Any other key pressed while an overview panel had key focus (the
+    /// window search). `text` is what the key types.
+    OverviewKey {
+        code: u16,
+        text: String,
+        modifiers: KeyModifiers,
+    },
+    /// The overview transition with this generation finished animating.
+    OverviewTransitionDone { generation: u64 },
+    /// Continuous overview gesture progress: vertical finger travel in
+    /// trackpad-normalized units since the previous sample (up is positive).
+    OverviewSwipe { delta: f64, elapsed_secs: f64 },
+    /// The fingers driving an overview gesture lifted.
+    OverviewSwipeEnd,
+    /// The overview's finger count landed on the trackpad (before moving).
+    OverviewTouchDown,
+    /// A background overview capture finished; picks it up promptly.
+    OverviewCaptureLanded,
+
     /// A new space (virtual desktop) has been created.
     SpaceCreated { space_id: WorkspaceId },
     /// A space has been destroyed.
     SpaceDestroyed { space_id: WorkspaceId },
+    /// The active space on a display changed (`CGS` 1329), carrying the new space ID.
+    SpaceCurrentChanged { space_id: WorkspaceId },
+    /// Space window memberships finished updating (`CGS` 1342).
+    SpaceMembershipChanged,
     /// The active space has changed.
     SpaceChanged,
 
@@ -184,6 +266,9 @@ pub enum Event {
     DockDidChangePref { msg: String },
     /// The Dock has restarted.
     DockDidRestart { msg: String },
+    /// `AppKit` reported that screen parameters (such as `NSScreen.visibleFrame`
+    /// after a Dock or menu bar change) have updated.
+    ScreenParametersChanged,
 
     /// A menu has been opened.
     MenuOpened { window_id: WinID },
@@ -193,6 +278,8 @@ pub enum Event {
     MenuBarHiddenChanged { msg: String },
     /// The system has woken from sleep.
     SystemWoke { msg: String },
+    /// The screen unlocked, displays woke, or the console session became active.
+    ScreenUnlocked,
 
     /// The system appearance (Light/Dark mode) has changed.
     ThemeChanged,
@@ -200,11 +287,24 @@ pub enum Event {
     /// A command has been issued to the window manager.
     Command { command: Command },
 
+    /// A tab-indicator segment was clicked. Raw `AppKit` signal, not a
+    /// `Command`, like `MenuOpened`/`MenuClosed`.
+    TabIndicatorClicked { window_id: WinID },
+
     /// A structured state query has been issued by a client.
     StateQuery {
         kind: StateQueryKind,
         respond_to: Reply,
     },
+
+    /// A client wants ordered outcomes for a layout batch.
+    Apply {
+        ops: Vec<crate::types::windowset::LayoutOp>,
+        respond_to: Reply,
+    },
+
+    /// A client wants to wait for layout motion to settle, up to two seconds.
+    AwaitLayout { respond_to: Reply },
 
     /// A client has asked for the window set: the same layout value a
     /// `paneru.windows` handler is given inside the daemon.
@@ -213,7 +313,7 @@ pub enum Event {
     /// A client has subscribed to state events. Carries the channel they are
     /// pushed to, which outlives the request that delivered it.
     StateSubscribe {
-        subscriber: Arc<paneru_shared_types::wire::Subscriber>,
+        subscriber: Arc<crate::types::wire::Subscriber>,
     },
 
     /// A client has read or written the script state store. Answered
@@ -245,12 +345,78 @@ impl Event {
                 | Event::MouseUp { .. }
                 | Event::MouseDragged { .. }
                 | Event::MouseMoved { .. }
+                | Event::CancelDrag
                 | Event::Swipe { .. }
                 | Event::VerticalSwipe { .. }
                 | Event::VerticalScrollTick { .. }
                 | Event::Scroll { .. }
                 | Event::TouchpadDown
                 | Event::TouchpadUp
+        )
+    }
+
+    /// Maps bare `Escape` (`0x35`), `Return` (`0x24`), and keypad `Enter`
+    /// (`0x4C`) virtual keycodes to their overview actions, shared by the
+    /// `CGEvent` tap and `OverviewView`.
+    pub const fn from_overview_keycode(keycode: u16) -> Option<Self> {
+        match keycode {
+            0x35 => Some(Self::OverviewDismiss),
+            0x24 | 0x4C => Some(Self::OverviewAccept),
+            _ => None,
+        }
+    }
+
+    /// Whether this event directly drives or wakes the workspace overview.
+    pub fn is_overview(&self) -> bool {
+        matches!(
+            self,
+            Event::Command {
+                command: Command::Overview,
+            } | Event::OverviewClick { .. }
+                | Event::OverviewScroll { .. }
+                | Event::OverviewDismiss
+                | Event::OverviewAccept
+                | Event::OverviewKey { .. }
+                | Event::OverviewTransitionDone { .. }
+                | Event::OverviewSwipe { .. }
+                | Event::OverviewSwipeEnd
+                | Event::OverviewTouchDown
+                | Event::OverviewCaptureLanded
+        )
+    }
+
+    /// Whether this is a window command the open overview takes to move its
+    /// selection (see [`overview_move`](crate::overview::overview_move)).
+    pub fn moves_overview_selection(&self) -> bool {
+        matches!(
+            self,
+            Event::Command {
+                command: Command::Window(op),
+            } if crate::overview::overview_move(op).is_some()
+        )
+    }
+
+    /// Whether this OS environment change invalidates an open overview and
+    /// requires tearing down its stationary panels immediately.
+    pub fn invalidates_overview(&self) -> bool {
+        matches!(
+            self,
+            Event::SpaceChanged
+                | Event::SpaceCurrentChanged { .. }
+                | Event::SpaceDestroyed { .. }
+                | Event::Command {
+                    command: Command::Desktop(_),
+                }
+                | Event::DisplayAdded { .. }
+                | Event::DisplayRemoved { .. }
+                | Event::DisplayMoved { .. }
+                | Event::DisplayResized { .. }
+                | Event::DisplayConfigured { .. }
+                | Event::DisplayChanged
+                | Event::MissionControlShowAllWindows
+                | Event::MissionControlShowFrontWindows
+                | Event::MissionControlShowDesktop
+                | Event::Exit
         )
     }
 }

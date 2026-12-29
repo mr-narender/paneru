@@ -58,6 +58,42 @@ pub type Reply = async_mach_ports::Reply<MessagePack>;
 /// A lasting channel to a client that asked for events.
 pub type Subscriber = async_mach_ports::Subscriber<MessagePack>;
 
+/// `BOOTSTRAP_NOT_PRIVILEGED` from `<servers/bootstrap.h>`.
+///
+/// `async_mach_ports` does not name this status, so it surfaces as
+/// `Error::Mach(1100)` (`0x0000044c`).
+pub const BOOTSTRAP_NOT_PRIVILEGED: i32 = 1100;
+
+/// Formats a client connection error into an actionable message.
+#[must_use]
+pub fn connect_error_message(err: &Error) -> String {
+    match err {
+        Error::NotRunning => "paneru is not running".to_string(),
+        Error::Mach(BOOTSTRAP_NOT_PRIVILEGED) => format!(
+            "Mach service lookup denied ({err}: BOOTSTRAP_NOT_PRIVILEGED). \
+             The calling process may be sandboxed or in a different launchd session, \
+             or the launch agent plist may be outdated (try `paneru reinstall`)."
+        ),
+        other => other.to_string(),
+    }
+}
+
+/// Formats a daemon bind error into an actionable message.
+#[must_use]
+pub fn bind_error_message(err: &Error) -> String {
+    match err {
+        Error::AlreadyRunning => {
+            "another Paneru instance already owns the Mach service".to_string()
+        }
+        Error::Mach(BOOTSTRAP_NOT_PRIVILEGED) => format!(
+            "Mach service registration denied ({err}: BOOTSTRAP_NOT_PRIVILEGED). \
+             Another Paneru instance may already own the service, or the launch agent \
+             plist may be missing MachServices (try `paneru reinstall`)."
+        ),
+        other => other.to_string(),
+    }
+}
+
 /// Connects to a service as a client.
 ///
 /// # Errors
@@ -76,13 +112,15 @@ pub fn bind<T: DeserializeOwned>(service: &str) -> Result<Receiver<T>> {
     async_mach_ports::Receiver::bind(service, MessagePack)
 }
 
-use crate::commands::Command;
-pub use crate::script_state::WriteOutcome;
+use crate::types::commands::Command;
+pub use crate::types::script_state::WriteOutcome;
 
-use crate::script_state::ScriptStateWrite;
-use crate::script_value::ScriptValue;
-use crate::state::{ActiveState, QueryState, StateQueryKind, VirtualWorkspaceState, WindowState};
-use crate::windowset::{LayoutOp, WindowSet};
+use crate::types::script_state::ScriptStateWrite;
+use crate::types::script_value::ScriptValue;
+use crate::types::state::{
+    ActiveState, DesktopState, QueryState, StateQueryKind, VirtualWorkspaceState, WindowState,
+};
+use crate::types::windowset::{LayoutOp, WindowSet};
 
 /// Something a client asks the daemon to do.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -99,6 +137,10 @@ pub enum Request {
     /// Replay a transform's recorded operations against the live world.
     /// Fire-and-forget, for the same reason [`Request::Command`] is.
     WindowSetApply(Vec<LayoutOp>),
+    /// Replay operations and report an outcome for each, in request order.
+    Apply(Vec<LayoutOp>),
+    /// Wait for the current layout motion to settle, up to two seconds.
+    AwaitLayout,
     /// Read or write the script-state store.
     ScriptState(ScriptStateRequest),
     /// Ask for state events to be pushed as they happen.
@@ -121,9 +163,22 @@ pub enum Response {
     Query(QueryPayload),
     WindowSet(Box<WindowSet>),
     ScriptState(ScriptStateResponse),
+    Applied(Vec<OpOutcome>),
+    /// The answer to [`Request::AwaitLayout`], sent when motion settles or the
+    /// two-second wait expires.
+    LayoutWaitComplete,
     /// The request could not be answered. Carries the message a client should
     /// show.
     Error(String),
+}
+
+/// The result of processing one operation in a layout batch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OpOutcome {
+    /// Accepted by the layout handler. Window motion may still be in progress.
+    Applied,
+    /// Not applied; carries the reason a client may show.
+    Refused(String),
 }
 
 /// The answer to a [`Request::Query`], one variant per [`StateQueryKind`].
@@ -131,6 +186,7 @@ pub enum Response {
 pub enum QueryPayload {
     State(Box<QueryState>),
     VirtualWorkspaces(Vec<VirtualWorkspaceState>),
+    Desktops(Vec<DesktopState>),
     Active(Box<ActiveState>),
     OnScreen(Vec<WindowState>),
 }
@@ -146,6 +202,7 @@ impl QueryPayload {
         match self {
             Self::State(state) => serde_json::to_value(state),
             Self::VirtualWorkspaces(rows) => serde_json::to_value(rows),
+            Self::Desktops(desktops) => serde_json::to_value(desktops),
             Self::Active(active) => serde_json::to_value(active),
             Self::OnScreen(windows) => serde_json::to_value(windows),
         }
@@ -164,8 +221,8 @@ pub enum ScriptStateResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::{Command, Direction, Operation};
-    use crate::state::Frame;
+    use crate::types::commands::{Command, Direction, Operation};
+    use crate::types::state::Frame;
     use std::sync::Arc;
 
     fn round_trip<T>(value: &T)
@@ -182,9 +239,21 @@ mod tests {
         round_trip(&Request::Command(Command::Window(Operation::Focus(
             Direction::East,
         ))));
+        round_trip(&Request::Apply(vec![LayoutOp::Focus(7)]));
+        round_trip(&Request::AwaitLayout);
+        round_trip(&Response::LayoutWaitComplete);
         round_trip(&Request::Query(StateQueryKind::Active));
+        round_trip(&Request::Query(StateQueryKind::Desktops));
         round_trip(&Request::WindowSet);
         round_trip(&Request::WindowSetApply(vec![LayoutOp::Focus(7)]));
+        round_trip(&Request::Apply(Vec::new()));
+        round_trip(&Request::Apply(vec![LayoutOp::Focus(7)]));
+        round_trip(&Request::WindowSetApply(vec![LayoutOp::Place {
+            window: 7,
+            space: 123,
+            workspace: 2,
+            index: 0,
+        }]));
         round_trip(&Request::Subscribe);
         round_trip(&Request::ScriptState(ScriptStateRequest::Get {
             key: "pads.term".to_string(),
@@ -200,6 +269,7 @@ mod tests {
         round_trip(&Response::Query(
             QueryPayload::VirtualWorkspaces(Vec::new()),
         ));
+        round_trip(&Response::Query(QueryPayload::Desktops(Vec::new())));
         round_trip(&Response::Query(QueryPayload::OnScreen(Vec::new())));
         round_trip(&Response::ScriptState(ScriptStateResponse::Value(Some(
             ScriptValue::Str("hello".to_string()),
@@ -207,6 +277,11 @@ mod tests {
         round_trip(&Response::ScriptState(ScriptStateResponse::Write(
             WriteOutcome::Applied { changed: true },
         )));
+        round_trip(&Response::Applied(Vec::new()));
+        round_trip(&Response::Applied(vec![
+            OpOutcome::Applied,
+            OpOutcome::Refused("window is gone".to_string()),
+        ]));
         round_trip(&Response::Error("no such window".to_string()));
     }
 
@@ -214,13 +289,15 @@ mod tests {
     /// a client actually transforms, so it gets its own round trip.
     #[test]
     fn the_window_set_survives_the_wire() {
-        use crate::windowset::{ColumnSet, DisplaySet, WindowRec, WorkspaceSet};
+        use crate::types::windowset::{ColumnSet, DisplaySet, WindowRec, WorkspaceSet};
 
         let window = |id| WindowRec {
             id,
             app_name: "Test App".to_string(),
             bundle_id: "com.example.test".to_string(),
             title: format!("Window {id}"),
+            role: Some("AXWindow".to_string()),
+            subrole: Some("AXStandardWindow".to_string()),
             frame: Some(Frame {
                 x: 0,
                 y: 0,
@@ -267,7 +344,7 @@ mod tests {
         assert_eq!(decoded.east(1), Some(2));
         // Ops are deliberately not carried: a set off the wire is one nothing
         // has been asked of yet.
-        assert!(decoded.ops().is_empty());
+        assert_eq!(decoded.ops(), []);
     }
 
     #[test]
@@ -280,5 +357,26 @@ mod tests {
             "a query request took {} bytes",
             bytes.len()
         );
+    }
+
+    #[test]
+    fn bootstrap_not_privileged_messages_explain_the_error() {
+        let err = Error::Mach(BOOTSTRAP_NOT_PRIVILEGED);
+
+        let client = connect_error_message(&err);
+        assert!(client.contains("0x0000044c"), "{client}");
+        assert!(client.contains("BOOTSTRAP_NOT_PRIVILEGED"), "{client}");
+        assert!(client.contains("paneru reinstall"), "{client}");
+
+        let daemon = bind_error_message(&err);
+        assert!(daemon.contains("0x0000044c"), "{daemon}");
+        assert!(daemon.contains("BOOTSTRAP_NOT_PRIVILEGED"), "{daemon}");
+        assert!(daemon.contains("MachServices"), "{daemon}");
+
+        assert_eq!(
+            connect_error_message(&Error::NotRunning),
+            "paneru is not running"
+        );
+        assert!(bind_error_message(&Error::AlreadyRunning).contains("already owns"));
     }
 }
