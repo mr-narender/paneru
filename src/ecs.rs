@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
@@ -7,7 +8,7 @@ use bevy::app::{AppExit, First, Last, PostUpdate, PreUpdate, Startup};
 use bevy::ecs::change_detection::DetectChanges;
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::lifecycle::RemovedComponents;
-use bevy::ecs::message::Messages;
+use bevy::ecs::message::{Message, Messages};
 use bevy::ecs::query::{Added, Changed, Or, With, Without};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::schedule::SystemCondition;
@@ -35,8 +36,10 @@ use crate::errors::Result;
 use crate::events::{Event, EventSender, InputEvent, OverviewEvent};
 #[cfg(feature = "lua")]
 use crate::lua;
+use crate::manager::position_writer::ThreadedWriter;
 use crate::manager::{
-    Application, Origin, ProcessApi, Size, Window, WindowManager, WindowManagerApi, WindowManagerOS,
+    Application, Origin, PositionWriter, ProcessApi, Size, Window, WindowManager, WindowManagerApi,
+    WindowManagerOS,
 };
 use crate::overlay::{FlashMessageManager, OverlayManager, TabIndicatorManager};
 use crate::platform::{Modifiers, PlatformCallbacks, WinID, WorkspaceId};
@@ -283,6 +286,7 @@ pub fn register_systems(app: &mut bevy::app::App) {
     // double-buffered and dropped after a frame like any other message stream.
     app.add_message::<InputEvent>();
     app.add_message::<OverviewEvent>();
+    app.add_message::<RecheckFrameEvent>();
     // Sample Bevy time after the blocking OS wait, so this frame uses its own
     // elapsed interval rather than the previous frame's sleep.
     app.add_systems(
@@ -294,11 +298,21 @@ pub fn register_systems(app: &mut bevy::app::App) {
     app.add_systems(
         PreUpdate,
         (
-            systems::demux_input_events.in_set(PreUpdateSet::Demux),
+            systems::demux_input_events
+                .in_set(PreUpdateSet::Demux)
+                .run_if(on_message::<Event>),
+            (
+                systems::settle_position_writes::<Without<CommitAfterWrite>>,
+                systems::recheck_settled_frames,
+            )
+                .chain()
+                .in_set(PreUpdateSet::Demux),
             // Read creation notifications in the same frame that pumps them.
             // Otherwise an idle pump can wait up to its next timeout before
             // the first resize of a newly visible window.
-            systems::window_creation_event.in_set(PreUpdateSet::Dispatch),
+            systems::window_creation_event
+                .in_set(PreUpdateSet::Dispatch)
+                .run_if(on_message::<Event>),
         ),
     );
     app.add_systems(
@@ -309,6 +323,7 @@ pub fn register_systems(app: &mut bevy::app::App) {
                 systems::window_moved_update_frame,
             )
                 .chain()
+                .run_if(on_message::<Event>.or_eager(on_message::<RecheckFrameEvent>))
                 .run_if(not_swiping),
             workspace::verify_pending_destroys
                 .run_if(not(resource_exists::<Initializing>))
@@ -322,7 +337,7 @@ pub fn register_systems(app: &mut bevy::app::App) {
                 .run_if(not(resource_exists::<restore::SessionRestore>))
                 .run_if(|reconcile: Res<display::DisplayReconcileState>| reconcile.is_idle())
                 .run_if(on_timer(CLOSED_WINDOW_CHECK_FREQ)),
-            systems::auto_discover_unmanaged_focused_windows,
+            systems::auto_discover_unmanaged_focused_windows.run_if(on_message::<Event>),
             systems::retry_front_switch,
         )
             .in_set(UpdateSet::Events),
@@ -367,7 +382,7 @@ pub fn register_systems(app: &mut bevy::app::App) {
             systems::update_low_power_state
                 .run_if(resource_exists::<LowPowerMode>)
                 .run_if(on_timer(LOW_POWER_MODE_CHECK)),
-            restore::tick_restore_grace,
+            restore::tick_restore_grace.run_if(resource_exists::<restore::SessionRestore>),
             state::periodic_state_save
                 .run_if(resource_exists::<state::LayoutStateFile>)
                 .run_if(not(resource_exists::<Initializing>))
@@ -386,10 +401,12 @@ pub fn register_systems(app: &mut bevy::app::App) {
         (
             systems::animate_entities,
             systems::animate_resize_entities,
+            systems::settle_position_writes::<With<CommitAfterWrite>>,
             systems::commit_window_shrink.run_if(not(resource_exists::<Initializing>)),
             systems::commit_window_position.run_if(not(resource_exists::<Initializing>)),
             systems::verify_window_position.run_if(not(resource_exists::<Initializing>)),
             systems::commit_window_size.run_if(not(resource_exists::<Initializing>)),
+            systems::finish_deferred_commits,
             systems::restore_enhanced_ui.run_if(crate::manager::enhanced_ui_restore_pending),
         )
             .chain()
@@ -418,7 +435,12 @@ pub fn register_systems(app: &mut bevy::app::App) {
     // The runner exits only once the whole frame has run, so cleanup has to
     // come after every system that writes window frames, or a running
     // animation overwrites the frames it restores.
-    app.add_systems(Last, systems::cleanup_on_exit.run_if(on_message::<AppExit>));
+    app.add_systems(
+        Last,
+        (systems::stop_position_writes, systems::cleanup_on_exit)
+            .chain()
+            .run_if(on_message::<AppExit>),
+    );
 }
 
 /// Registers all the event triggers for the window manager.
@@ -430,21 +452,33 @@ pub fn register_triggers(app: &mut bevy::app::App) {
             .in_set(PreUpdateSet::Dispatch)
             .run_if(on_message::<Event>),
     );
+    let resize_verify_needed = |mut removed: RemovedComponents<ResizeMarker>,
+                                deferred: Query<
+        (),
+        (With<PendingResizeVerify>, Without<PendingPositionWrite>),
+    >| { removed.read().count() > 0 || !deferred.is_empty() };
+    let focus_trigger_needed =
+        on_message::<Event>.or_eager(|confirmed: Option<Res<triggers::ConfirmedAppFocus>>| {
+            confirmed.is_some_and(|confirmed| !confirmed.is_empty())
+        });
     app.add_systems(
         Update,
         (
-            triggers::front_switched_trigger,
-            triggers::mission_control_trigger,
-            triggers::application_event_trigger,
-            triggers::dispatch_application_messages,
-            triggers::window_destroyed_trigger,
-            triggers::refresh_configuration_trigger,
+            (
+                triggers::front_switched_trigger,
+                triggers::mission_control_trigger,
+                triggers::application_event_trigger,
+                triggers::dispatch_application_messages,
+                triggers::window_destroyed_trigger,
+                triggers::refresh_configuration_trigger,
+                triggers::theme_change_trigger,
+            )
+                .run_if(on_message::<Event>),
             triggers::refresh_window_padding
                 .after(triggers::refresh_configuration_trigger)
                 .run_if(resource_changed::<Config>)
                 .run_if(not(resource_exists::<Initializing>)),
-            triggers::theme_change_trigger,
-            triggers::window_resize_verifier,
+            triggers::window_resize_verifier.run_if(resize_verify_needed),
             triggers::settle_refused_resize.after(triggers::window_resize_verifier),
         )
             .in_set(UpdateSet::Events),
@@ -453,7 +487,8 @@ pub fn register_triggers(app: &mut bevy::app::App) {
         Update,
         triggers::window_focused_trigger
             .in_set(UpdateSet::Focus)
-            .before(focus::fix_window_size_on_focus),
+            .before(focus::fix_window_size_on_focus)
+            .run_if(focus_trigger_needed),
     );
     app.add_observer(triggers::window_unmanaged_trigger)
         .add_observer(triggers::window_managed_trigger)
@@ -518,6 +553,49 @@ pub struct AwaitResize {
 /// puts the window back where it was.
 #[derive(Component, Debug)]
 pub struct ResizeAnchor(pub i32);
+
+/// A window whose last move is still with the [`PositionWriter`]. Its real
+/// frame trails [`Position`], so systems neither read that frame nor resize
+/// the window until the move has landed.
+///
+/// [`PositionWriter`]: crate::manager::PositionWriter
+#[derive(Component)]
+pub struct PendingPositionWrite;
+
+/// A window that also needs a resize, found while a move was still pending.
+/// Position and size are committed together once the move has landed.
+#[derive(Component)]
+pub struct CommitAfterWrite;
+
+/// The app reported a move that was not read, because the window or its strip
+/// was still moving. The frame is read once everything has settled.
+#[derive(Component)]
+pub struct RecheckPosition;
+
+/// Like [`RecheckPosition`], for a reported resize.
+#[derive(Component)]
+pub struct RecheckSize;
+
+/// Deferred [`VerifyWindowSize`] check queued when a window gained focus while
+/// a position write was still pending. Kept separate from [`RecheckSize`] so it
+/// never fabricates a `WindowResized` event or triggers edge-resize strip shifts.
+#[derive(Component)]
+pub struct PendingSizeVerify;
+
+/// Deferred resize verification queued when `ResizeMarker` finished while a
+/// position write was still pending.
+#[derive(Component)]
+pub struct PendingResizeVerify;
+
+/// Internal recheck requests emitted by [`systems::recheck_settled_frames`]
+/// once a window and the layout have come to rest. Kept off the global
+/// [`Event`] stream so Lua hooks and query subscribers do not receive
+/// duplicate `WindowMoved` / `WindowResized` notifications.
+#[derive(Message)]
+pub(crate) enum RecheckFrameEvent {
+    Moved(WinID),
+    Resized(WinID),
+}
 
 /// Marker component indicating that windows around the marked entity need to be reshuffled.
 #[derive(Component)]
@@ -772,7 +850,7 @@ pub struct VerifyFocus {
 #[derive(Component)]
 pub struct BruteforceWindows(Task<Vec<Window>>);
 
-#[derive(Component, Debug)]
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DockPosition {
     Bottom(i32),
     Left(i32),
@@ -1169,6 +1247,9 @@ pub fn setup_bevy_app(sender: EventSender, receiver: Receiver<Event>) -> Result<
         .add_message::<Event>()
         .insert_resource(Time::<Virtual>::from_max_delta(Duration::from_secs(10)))
         .insert_resource(WindowManager(window_manager))
+        .insert_resource(PositionWriter(Box::new(ThreadedWriter::with_waker(
+            Arc::clone(sender.waker()),
+        ))))
         .insert_resource(SkipReshuffle(false))
         .insert_resource(SystemTheme {
             is_dark: crate::util::is_dark_mode(),
