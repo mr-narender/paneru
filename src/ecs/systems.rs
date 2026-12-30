@@ -29,10 +29,10 @@ use crate::ecs::layout::{Column, DisplayViewports, LayoutStrip, PARKED_STRIP_SLI
 use crate::ecs::params::{FrameActivity, LayoutMotion, Windows};
 use crate::ecs::{
     ActiveWorkspaceMarker, Bounds, BruteforceWindows, CommitAfterWrite, FlashMessage,
-    FocusedMarker, Initializing, LowPowerMode, MissionControlActive, ParkedTabMarker,
-    PendingPositionWrite, Position, ReadDisplayProperties, RecheckFrameEvent, RecheckPosition,
-    RecheckSize, RestoreWindowState, Scrolling, SendMessageTrigger, SpawnCommandsExt, SystemTheme,
-    Unmanaged, WidthRatio, WindowProperties,
+    FloatsWhenRestored, FocusedMarker, Initializing, LowPowerMode, MissionControlActive,
+    ParkedTabMarker, PendingPositionWrite, Position, ReadDisplayProperties, RecheckFrameEvent,
+    RecheckPosition, RecheckSize, RestoreWindowState, Scrolling, SendMessageTrigger,
+    SpawnCommandsExt, SystemTheme, Unmanaged, WidthRatio, WindowProperties,
 };
 use crate::events::{Event, InputEvent, OverviewEvent};
 use crate::manager::{
@@ -1769,6 +1769,8 @@ pub(super) fn update_overlays(
     }
 
     let Some((window, entity)) = windows.focused() else {
+        // The last window was closed — do not leave its border on the empty desktop.
+        overlay_mgr.hide_all();
         return;
     };
     let focused_window_id = window.id();
@@ -2360,7 +2362,12 @@ pub(super) fn stop_position_writes(writer: Res<PositionWriter>) {
 /// minimized windows stay where they are.
 pub(crate) fn cleanup_on_exit(
     mut exit_events: MessageReader<AppExit>,
-    mut all_windows: Query<(Entity, &mut Window, Option<&Unmanaged>)>,
+    mut all_windows: Query<(
+        Entity,
+        &mut Window,
+        Option<&Unmanaged>,
+        Has<FloatsWhenRestored>,
+    )>,
     strips: Query<(&LayoutStrip, &ChildOf)>,
     displays: Query<&Display>,
     window_manager: Res<WindowManager>,
@@ -2370,7 +2377,7 @@ pub(crate) fn cleanup_on_exit(
     for _ in exit_events.read() {
         let ids = all_windows
             .iter()
-            .map(|(_, w, _)| w.id())
+            .map(|(_, w, ..)| w.id())
             .collect::<Vec<_>>();
         info!("exit cleanup: restoring {} window(s)", ids.len());
         window_manager.dim_windows(&ids, 0.0);
@@ -2388,8 +2395,10 @@ pub(crate) fn cleanup_on_exit(
             return;
         }
 
-        for (entity, mut window, unmanaged) in &mut all_windows {
-            if matches!(unmanaged, Some(Unmanaged::Floating | Unmanaged::Minimized)) {
+        for (entity, mut window, unmanaged, floats_when_restored) in &mut all_windows {
+            if matches!(unmanaged, Some(Unmanaged::Floating | Unmanaged::Minimized))
+                || floats_when_restored
+            {
                 continue;
             }
             let frame = window.frame();

@@ -188,9 +188,11 @@ pub fn register_systems(app: &mut bevy::app::App) {
                           strip_changed: OverlayStripChanged,
                           mut scrolling_removed: RemovedComponents<Scrolling>,
                           focus_gained: Query<(), Added<FocusedMarker>>,
+                          mut focus_removed: RemovedComponents<FocusedMarker>,
                           workspace_changed: Query<(), Added<ActiveWorkspaceMarker>>,
                           focused_moved: OverlayFocusedMoved| {
         let scrolling_ended = scrolling_removed.read().count() > 0;
+        let focus_lost = focus_removed.read().count() > 0;
         let dragging = drag.is_some_and(|drag| drag.dragging());
         let drag_toggled = dragging != *was_dragging;
         *was_dragging = dragging;
@@ -207,6 +209,7 @@ pub fn register_systems(app: &mut bevy::app::App) {
                             || scrolling_ended
                             || !strip_changed.is_empty()
                             || !focus_gained.is_empty()
+                            || focus_lost
                             || !workspace_changed.is_empty()
                             || !focused_moved.is_empty()))))
     };
@@ -697,9 +700,10 @@ pub enum Unmanaged {
     Hidden,
 }
 
-/// Marks a minimized window that floated before it was minimized, because
-/// `Unmanaged::Minimized` replaced its `Unmanaged::Floating`. Restoring the
-/// window floats it again instead of tiling it.
+/// Marks a minimized or hidden window that floated before it left the screen,
+/// because `Unmanaged::Minimized` or `Unmanaged::Hidden` replaced its
+/// `Unmanaged::Floating`. Restoring the window floats it again instead of
+/// tiling it.
 #[derive(Component, Debug)]
 pub struct FloatsWhenRestored;
 
@@ -1457,7 +1461,7 @@ impl WindowProperties {
 mod tests {
     use std::time::Duration;
 
-    use super::SystemTheme;
+    use super::{FloatsWhenRestored, FocusedMarker, SystemTheme, Unmanaged};
     use crate::{config::Config, tests::TestHarness};
     use bevy::prelude::*;
 
@@ -1654,6 +1658,214 @@ mod tests {
             overlays_last_run(&harness),
             before_end,
             "overlay must rerun to reappear when title-bar drag ends"
+        );
+    }
+
+    #[test]
+    fn overlays_hide_without_a_focused_window() {
+        use crate::overlay::OverlayManager;
+
+        let mut harness = TestHarness::new()
+            .with_config(border_config(true))
+            .with_windows(1);
+        harness
+            .world()
+            .insert_non_send(OverlayManager::new_headless());
+        harness.advance(Duration::from_secs(1));
+        assert!(
+            !harness.world().non_send::<OverlayManager>().is_hidden(),
+            "overlay must be visible while a window is focused"
+        );
+
+        harness.mock_state.os_close_window(0);
+        harness.advance(Duration::from_secs(1));
+        assert!(harness.world().non_send::<OverlayManager>().is_hidden());
+    }
+
+    #[test]
+    fn overlays_rerun_when_the_focused_floating_window_closes() {
+        use crate::commands::{Command, Operation};
+        use crate::events::Event;
+
+        let mut harness = TestHarness::new()
+            .with_config(border_config(true))
+            .with_windows(1);
+        harness.advance(Duration::from_secs(1));
+        harness.world().write_message(Event::Command {
+            command: Command::Window(Operation::Manage),
+        });
+        harness.advance(Duration::from_secs(1));
+
+        let before = overlays_last_run(&harness);
+        harness.mock_state.os_close_window(0);
+        harness.advance(Duration::from_secs(1));
+        assert_ne!(overlays_last_run(&harness), before);
+    }
+
+    #[test]
+    fn overlays_hide_when_lone_floating_window_minimizes_or_hides() {
+        use crate::commands::{Command, Operation};
+        use crate::events::Event;
+        use crate::overlay::OverlayManager;
+        use crate::tests::TEST_PROCESS_ID;
+
+        let mut harness = TestHarness::new()
+            .with_config(border_config(true))
+            .with_windows(1);
+        harness
+            .world()
+            .insert_non_send(OverlayManager::new_headless());
+        harness.advance(Duration::from_secs(1));
+        harness.world().write_message(Event::Command {
+            command: Command::Window(Operation::Manage),
+        });
+        harness.advance(Duration::from_secs(1));
+        assert!(!harness.world().non_send::<OverlayManager>().is_hidden());
+
+        // Minimizing the lone floating window clears FocusedMarker and hides overlays.
+        harness.mock_state.os_minimize_window(0, true);
+        harness.advance(Duration::from_millis(500));
+        assert!(
+            harness.world().non_send::<OverlayManager>().is_hidden(),
+            "overlay must hide when lone floating window minimizes"
+        );
+        let entity = harness
+            .world()
+            .query_filtered::<Entity, With<crate::manager::Window>>()
+            .single(harness.world())
+            .expect("window 0");
+        assert!(harness.world().get::<FocusedMarker>(entity).is_none());
+        assert!(matches!(
+            harness.world().get::<Unmanaged>(entity),
+            Some(Unmanaged::Minimized)
+        ));
+        assert!(harness.world().get::<FloatsWhenRestored>(entity).is_some());
+
+        // Deminimizing restores floating state and re-shows overlays on focus.
+        harness.mock_state.os_minimize_window(0, false);
+        harness
+            .world()
+            .write_message(Event::WindowFocused { window_id: 0 });
+        harness.advance(Duration::from_millis(500));
+        assert!(matches!(
+            harness.world().get::<Unmanaged>(entity),
+            Some(Unmanaged::Floating)
+        ));
+        assert!(harness.world().get::<FloatsWhenRestored>(entity).is_none());
+        assert!(!harness.world().non_send::<OverlayManager>().is_hidden());
+
+        // Hiding the app hides the lone floating window and hides overlays.
+        harness.world().write_message(Event::ApplicationHidden {
+            pid: TEST_PROCESS_ID,
+        });
+        harness.advance(Duration::from_millis(500));
+        assert!(
+            harness.world().non_send::<OverlayManager>().is_hidden(),
+            "overlay must hide when lone floating window's app hides"
+        );
+        assert!(harness.world().get::<FocusedMarker>(entity).is_none());
+        assert!(matches!(
+            harness.world().get::<Unmanaged>(entity),
+            Some(Unmanaged::Hidden)
+        ));
+        assert!(harness.world().get::<FloatsWhenRestored>(entity).is_some());
+
+        // Unhiding restores floating state without re-tiling.
+        harness.world().write_message(Event::ApplicationVisible {
+            pid: TEST_PROCESS_ID,
+        });
+        harness
+            .world()
+            .write_message(Event::WindowFocused { window_id: 0 });
+        harness.advance(Duration::from_millis(500));
+        assert!(matches!(
+            harness.world().get::<Unmanaged>(entity),
+            Some(Unmanaged::Floating)
+        ));
+        assert!(harness.world().get::<FloatsWhenRestored>(entity).is_none());
+        assert!(!harness.world().non_send::<OverlayManager>().is_hidden());
+    }
+
+    #[test]
+    fn minimized_floating_window_hands_focus_to_tiled_and_external_focus_keeps_hidden_float() {
+        use bevy::app::AppExit;
+        use bevy::ecs::system::RunSystemOnce as _;
+
+        use crate::commands::{Command, Operation};
+        use crate::events::Event;
+        use crate::tests::TEST_PROCESS_ID;
+
+        let mut harness = TestHarness::new().with_windows(2);
+        harness.advance(Duration::from_millis(500));
+        // Float the focused window 0 while window 1 stays tiled.
+        harness.world().write_message(Event::Command {
+            command: Command::Window(Operation::Manage),
+        });
+        harness.advance(Duration::from_millis(500));
+
+        // Minimizing focused floating window 0 hands focus to tiled window 1.
+        harness.mock_state.os_minimize_window(0, true);
+        harness.advance(Duration::from_millis(500));
+        let focused_id = harness
+            .world()
+            .query_filtered::<&crate::manager::Window, With<FocusedMarker>>()
+            .single(harness.world())
+            .map(|window| window.id())
+            .ok();
+        assert_eq!(focused_id, Some(1));
+
+        // Deminimize window 0, then hide the app and verify exit cleanup leaves
+        // the hidden floating window at its floating origin.
+        harness.mock_state.os_minimize_window(0, false);
+        harness.advance(Duration::from_millis(200));
+        let floating_frame = harness.mock_state.create_window(0).frame();
+        harness.world().write_message(Event::ApplicationHidden {
+            pid: TEST_PROCESS_ID,
+        });
+        harness.advance(Duration::from_millis(200));
+
+        // External WindowFocused before ApplicationVisible restores floating, not tiled.
+        let win0_entity = harness
+            .world()
+            .query::<(Entity, &crate::manager::Window)>()
+            .iter(harness.world())
+            .find_map(|(e, w)| (w.id() == 0).then_some(e))
+            .expect("window 0");
+        assert!(matches!(
+            harness.world().get::<Unmanaged>(win0_entity),
+            Some(Unmanaged::Hidden)
+        ));
+        assert!(
+            harness
+                .world()
+                .get::<FloatsWhenRestored>(win0_entity)
+                .is_some()
+        );
+
+        // Exit cleanup while hidden must not center a window that was floating.
+        harness.world().write_message(AppExit::Success);
+        harness
+            .world()
+            .run_system_once(super::systems::cleanup_on_exit)
+            .expect("running cleanup_on_exit");
+        assert_eq!(
+            harness.mock_state.create_window(0).frame(),
+            floating_frame,
+            "cleanup_on_exit must not center a hidden floating window"
+        );
+
+        // External WindowFocused restores Unmanaged::Floating instead of tiling.
+        harness.mock_state.focus_window(0);
+        harness.advance(Duration::from_millis(300));
+        assert!(matches!(
+            harness.world().get::<Unmanaged>(win0_entity),
+            Some(Unmanaged::Floating)
+        ));
+        assert!(
+            harness
+                .world()
+                .get::<FloatsWhenRestored>(win0_entity)
+                .is_none()
         );
     }
 
