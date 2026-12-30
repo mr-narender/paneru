@@ -4,15 +4,12 @@ Paneru exposes structured state over the same IPC channel used by `send-cmd`:
 a Mach service named `com.github.karinushka.paneru`. The CLI commands below
 require a running Paneru daemon.
 
-**The JSON below is what the CLI prints, not what crosses between processes.**
-Requests and responses travel as typed values in a compact binary encoding
-(`postcard`); `paneru query` and `paneru subscribe` render them as JSON because
-a terminal — and `jq`, and a status bar's shell script — needs text. Anything
-consuming these commands' output sees exactly the shapes documented here.
+Requests and responses use MessagePack with named fields over IPC.
+The `paneru query` and `paneru subscribe` commands render their results as JSON.
 
 A client written in Rust can skip the JSON entirely by using the
-`paneru-shared-types` crate: its `wire::Request` and `wire::Response` are the
-protocol, and `paneru-mach-ipc` is the transport.
+`paneru::types` module (`src/types`): its `wire::Request` and `wire::Response`
+are the protocol, and `async-mach-ports` is the transport.
 
 All query responses are a single JSON document. `subscribe` emits
 line-delimited JSON, with one complete event object per line.
@@ -22,6 +19,7 @@ line-delimited JSON, with one complete event object per line.
 ```shell
 paneru query state --json
 paneru query virtual-workspaces --json
+paneru query desktops --json
 paneru query active --json
 ```
 
@@ -68,6 +66,8 @@ Returns the complete state document.
           "bundle_id": "com.apple.Terminal",
           "app_name": "Terminal",
           "title": "paneru",
+          "role": "AXWindow",
+          "subrole": "AXStandardWindow",
           "focused": true,
           "floating": false
         }
@@ -105,10 +105,30 @@ Returns only the `virtual_workspaces` array from the complete state document.
         "bundle_id": "com.apple.Terminal",
         "app_name": "Terminal",
         "title": "paneru",
+        "role": "AXWindow",
+        "subrole": "AXStandardWindow",
         "focused": true,
         "floating": false
       }
     ]
+  }
+]
+```
+
+### `paneru query desktops --json`
+
+Returns the `desktops` array of native macOS Spaces across displays in Mission Control order (`number` is 1-based among ordinary Desktops on that display, or `null` for Fullscreen Spaces):
+
+```json
+[
+  {
+    "space_id": 4,
+    "uuid": "5B4E2D1A-...",
+    "display_id": 1,
+    "number": 1,
+    "space_index": 0,
+    "kind": "desktop",
+    "active": true
   }
 ]
 ```
@@ -138,6 +158,7 @@ Returns only the active display, workspace, and focused-window state.
 | `active` | object | Current active display/native workspace/virtual workspace/focused window. |
 | `display_id` | number or null | CoreGraphics display id for the active display, when known. |
 | `native_workspace_id` | number or null | macOS Space id for the active native workspace, when known. |
+| `desktop_number` | number or null | One-based native Desktop number on the active display (`null` on Fullscreen Spaces). |
 | `virtual_workspace_number` | number or null | One-based Paneru virtual workspace number, when known. |
 | `focused_window_id` | number or null | Focused window id, when known. |
 | `focused_bundle_id` | string or null | Bundle id of the focused window's app, when known. |
@@ -151,8 +172,12 @@ Returns only the active display, workspace, and focused-window state.
 | `bundle_id` | string | Bundle id for the owning application, or an empty string if unknown. |
 | `app_name` | string | Display name for the owning application, or an empty string if unknown. |
 | `title` | string | Window title, or an empty string if unknown. |
+| `role` | string or null | Accessibility role (e.g. `AXWindow`), or null if the window reports none. |
+| `subrole` | string or null | Accessibility subrole (e.g. `AXStandardWindow`, `AXDialog`, `AXFloatingWindow`), or null if the window reports none. |
 | `focused` | boolean | Whether this window is focused. |
 | `floating` | boolean | Whether this window is unmanaged/floating. |
+| `column` | number or null | Zero-based column of a tiled window in its strip, left to right; `null` for floating windows. |
+| `row` | number or null | Zero-based row of a tiled window within its column, top to bottom; windows tabbed together share a row. |
 
 Paneru may include empty `windows` arrays for missing virtual workspace numbers
 inside a native workspace so integrations can render stable numbered slots.
@@ -166,7 +191,8 @@ paneru subscribe --json
 `subscribe` keeps its channel open and writes one JSON event per line. The stream
 is intended for integrations such as SketchyBar, so it emits changes that are
 useful for keeping a bar in sync: focus changes, native or virtual workspace
-changes, managed window-list changes, window title changes, and display changes.
+changes, managed window-list changes, window title changes, title-bar drags, and
+display changes.
 Paneru coalesces duplicate internal events from the same ECS tick and skips
 events whose relevant state has not changed since the last emitted event.
 Consumers should parse each line independently and then call
@@ -187,10 +213,9 @@ changes.
 {"event":"windows_changed","virtual_workspace_number":3,"active":{"display_id":1,"native_workspace_id":4,"virtual_workspace_number":3,"focused_window_id":321,"focused_bundle_id":"com.apple.Terminal","focused_app_name":"Terminal","focused_window_title":"paneru"}}
 ```
 
-Emitted after managed window creation/destruction/minimize/deminimize events and
-after Paneru moves or sends a window between virtual workspaces. The event is
-emitted only when Paneru's virtual workspace/window state differs from the last
-emitted `windows_changed` event.
+Paneru checks for changes after managed windows are created, destroyed, minimized or restored, and after moving windows between virtual workspaces.
+It also checks after processing layout operations from an IPC client or a Lua handler, including edits to hidden workspaces.
+The event is emitted when the virtual workspace/window state differs from the last emitted `windows_changed` event.
 
 ```json
 {"event":"window_focused","window_id":321,"bundle_id":"com.apple.Terminal","title":"paneru","virtual_workspace_number":3}
@@ -217,6 +242,26 @@ Emitted when display configuration changes. `display_id` can be `null` when the
 event is a global display-change notification and Paneru cannot resolve an
 active display id.
 
+```json
+{"event":"window_dragged","window_id":321,"landing":{"x":400,"y":20,"width":400,"height":748}}
+{"event":"window_dragged","window_id":321,"landing":null}
+```
+
+Emitted while a tiled window is dragged by its title bar, each time the slot it
+would drop into changes, and once more with `landing` `null` when the drag ends,
+dropped or cancelled. `landing` is that slot in global display coordinates, with
+the other columns already moved aside. It leaves out the window's
+`horizontal_padding` and `vertical_padding`, which a window's `frame` in
+`query state` includes. While the strip scrolls at a display edge the slot moves
+with it, so an event can come every frame. If the slot reaches past the display,
+the strip may scroll after the drop to bring the window into view.
+
+```json
+{"event":"desktops_changed","desktops":[{"space_id":4,"uuid":"5B4E2D1A-...","display_id":1,"number":1,"space_index":0,"kind":"desktop","active":true}],"active":{"display_id":1,"native_workspace_id":4,"desktop_number":1,"virtual_workspace_number":1,"focused_window_id":321,"focused_bundle_id":"com.apple.Terminal","focused_app_name":"Terminal","focused_window_title":"paneru"}}
+```
+
+Emitted when the native macOS Space list or active Space changes (switching, creating, destroying, or reordering Desktops).
+
 ## Virtual Workspace Commands
 
 Absolute virtual workspace selection is addressed as a window command:
@@ -235,3 +280,47 @@ window_virtualnum_3 = "cmd + alt - 3"
 window_virtualmovenum_3 = "cmd + alt + ctrl - 3"
 window_virtualsendnum_3 = "cmd + alt + shift - 3"
 ```
+
+## Placing a tiled column
+
+The IPC request `WindowSetApply` can carry a `place` layout operation.
+Name any window in the column and give the destination native Space ID, one-based virtual workspace number and zero-based column index.
+The JSON shows the structure of the MessagePack request.
+The index is measured after lifting the column out of its source and may point just past the last remaining column to append.
+
+```json
+{"WindowSetApply":[{"place":{"window":42,"space":7,"workspace":2,"index":0}}]}
+```
+
+The destination virtual workspace must already exist on the native Space currently shown on its display.
+It can be an unselected virtual workspace within that Space.
+The source native Space must also be shown on its display.
+The operation uses window positioning and skips requests that would require changing native Spaces on one display.
+This operation is available through IPC.
+The whole column moves, including its stack or tabs, without switching to the destination workspace.
+Stale or invalid destinations are skipped, as with other layout operations.
+
+To move one window out of a stack, send `unstack` before `place` in the same request.
+Paneru applies the operations in order.
+
+```json
+{"WindowSetApply":[{"unstack":42},{"place":{"window":42,"space":7,"workspace":2,"index":0}}]}
+```
+
+If the destination is stale, a successful unstack still takes effect.
+A group of native macOS tabs stays together.
+
+## Layout operation results
+
+Send `Apply` with the same operation list as `WindowSetApply` to receive
+`Applied` with one result per operation, in request order. For example, the
+MessagePack response `{"Applied": ["Applied", {"Refused": "window 42 is gone"}]}`
+says the first operation was accepted and the second was skipped. A refusal
+does not stop later operations. An empty batch returns an empty list.
+
+The reply reports processing of the batch. Window motion and deferred system
+work can continue after it arrives. Subscribe for changes to the shared layout.
+
+Send `"AwaitLayout"` to wait until layout motion is idle (up to two seconds).
+Paneru replies with `"LayoutWaitComplete"` both when motion settles and when the
+two-second timeout expires.

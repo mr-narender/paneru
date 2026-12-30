@@ -9,11 +9,13 @@ use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
 use crate::commands::register_commands;
 use crate::config::Config;
+use crate::ecs::desktop::DesktopEventsPlugin;
 use crate::ecs::display::DisplayEventsPlugin;
 use crate::ecs::focus::FocusEventsPlugin;
 use crate::ecs::layout::LayoutEventsPlugin;
 use crate::ecs::mouse::MouseEventsPlugin;
 use crate::ecs::scroll::ScrollEventsPlugin;
+use crate::ecs::setups::DisplaySetupsPlugin;
 use crate::ecs::state::PaneruState;
 use crate::ecs::workspace::WorkspaceEventsPlugin;
 use crate::ecs::{
@@ -21,7 +23,8 @@ use crate::ecs::{
     SpawnWindowTrigger, register_systems, register_triggers,
 };
 use crate::events::Event;
-use crate::manager::{Window, WindowManager};
+use crate::manager::position_writer::InlineWriter;
+use crate::manager::{PositionWriter, Window, WindowManager};
 use crate::platform::{Pid, WinID, WorkspaceId};
 
 use super::*;
@@ -75,6 +78,10 @@ impl TestHarness {
 
         let wm = mock_state.create_window_manager();
         world.insert_resource(WindowManager(Box::new(wm)));
+        world.insert_resource(PositionWriter(Box::new(InlineWriter)));
+        world.insert_non_send(crate::manager::spaces::DesktopBridge(Box::new(
+            mock_state.create_desktop_bridge(),
+        )));
 
         Self {
             app,
@@ -209,6 +216,17 @@ impl TestHarness {
     }
 
     pub(crate) fn run(&mut self, commands: Vec<Event>) {
+        let unreached: Vec<usize> = self
+            .verifiers
+            .keys()
+            .copied()
+            .filter(|iteration| *iteration >= commands.len())
+            .collect();
+        assert!(
+            unreached.is_empty(),
+            "verifiers for iterations {unreached:?} never run: only {} commands",
+            commands.len()
+        );
         for (iteration, command) in commands.into_iter().enumerate() {
             self.app.world_mut().write_message::<Event>(command);
 
@@ -263,12 +281,16 @@ fn setup_world() -> App {
         .insert_resource(Initializing)
         .add_plugins(MouseEventsPlugin)
         .add_plugins(ScrollEventsPlugin)
+        .add_plugins(DesktopEventsPlugin)
         .add_plugins(WorkspaceEventsPlugin)
         .add_plugins(LayoutEventsPlugin)
         .add_plugins(FocusEventsPlugin)
         .add_plugins(DisplayEventsPlugin)
+        .add_plugins(DisplaySetupsPlugin)
         .add_plugins((register_triggers, register_systems, register_commands));
 
+    crate::ecs::strip_unused_schedules(&mut bevy_app);
+    crate::ecs::run_schedules_inline(&mut bevy_app);
     bevy_app.insert_resource(TimeUpdateStrategy::ManualDuration(FRAME));
 
     bevy_app
@@ -337,7 +359,7 @@ macro_rules! assert_focused {
 #[macro_export]
 macro_rules! assert_on_workspace {
     ($world:expr, $window_id:expr, $workspace_id:expr) => {{
-        let entity = $crate::tests::harness::find_window_entity($window_id, $world);
+        let entity = $crate::tests::find_window_entity($window_id, $world);
         let mut query = $world.query::<&$crate::ecs::layout::LayoutStrip>();
         let found = query
             .iter($world)
@@ -353,7 +375,7 @@ macro_rules! assert_on_workspace {
 #[macro_export]
 macro_rules! assert_not_on_workspace {
     ($world:expr, $window_id:expr, $workspace_id:expr) => {{
-        let entity = $crate::tests::harness::find_window_entity($window_id, $world);
+        let entity = $crate::tests::find_window_entity($window_id, $world);
         let mut query = $world.query::<&$crate::ecs::layout::LayoutStrip>();
         let found = query
             .iter($world)
